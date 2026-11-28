@@ -147,6 +147,7 @@
     }
     .cbt-rich-content.ql-editor p { margin-bottom: 0.35em; }
     .cbt-rich-content.ql-editor p:last-child { margin-bottom: 0; }
+    #student-exam-view .cbt-rich-content img { cursor: zoom-in; border-radius: 0.5rem; }
 
     /* Custom Scrollbar */
     ::-webkit-scrollbar { width: 6px; height: 6px; }
@@ -3264,22 +3265,71 @@ function toggleStudentRagu(soalId) {
 
 function openStimulusZoom(imgUrl, title = '') {
   if (!imgUrl) return;
+  document.getElementById('cbt-img-zoom-overlay')?.remove();
+
+  let zoomScale = 1;
   const overlay = document.createElement('div');
-  overlay.className = 'fixed inset-0 bg-slate-950/85 z-[999999] flex items-center justify-center p-4 cursor-zoom-out';
+  overlay.id = 'cbt-img-zoom-overlay';
+  overlay.className = 'fixed inset-0 bg-slate-950/85 flex items-center justify-center p-3 sm:p-5';
+  overlay.style.zIndex = '2147483647';
   overlay.innerHTML = `
-    <div class="max-w-4xl max-h-[90vh] bg-white rounded-2xl p-3 shadow-2xl flex flex-col items-center gap-2" onclick="event.stopPropagation()">
-      <img src="${esc(imgUrl)}" alt="${esc(title)}" class="max-h-[78vh] w-auto object-contain rounded-lg" />
-      <div class="flex items-center justify-between w-full px-1">
-        <span class="text-xs font-bold text-slate-700 truncate">${esc(title || 'Gambar Stimulus')}</span>
-        <button type="button" class="px-3 py-1 rounded-lg bg-slate-800 text-white text-xs font-bold">Tutup</button>
+    <div class="max-w-5xl w-full max-h-[92vh] bg-white rounded-2xl p-3 sm:p-4 shadow-2xl flex flex-col gap-2.5" onclick="event.stopPropagation()">
+      <div class="flex flex-wrap items-center justify-between gap-2 pb-2 border-b border-slate-200">
+        <span class="text-xs sm:text-sm font-extrabold text-slate-800 truncate flex-1">${esc(title || 'Gambar Soal / Stimulus')}</span>
+        <div class="flex items-center gap-1.5 shrink-0">
+          <button type="button" data-zoom-action="out" title="Perkecil" class="px-2.5 py-1 rounded-lg bg-slate-100 hover:bg-slate-200 text-slate-800 text-xs font-extrabold border border-slate-300">−</button>
+          <button type="button" data-zoom-action="reset" title="Reset Ukuran" class="px-2.5 py-1 rounded-lg bg-slate-100 hover:bg-slate-200 text-slate-700 text-xs font-bold border border-slate-300 min-w-[52px]">100%</button>
+          <button type="button" data-zoom-action="in" title="Perbesar" class="px-2.5 py-1 rounded-lg bg-blue-600 hover:bg-blue-700 text-white text-xs font-extrabold">+</button>
+          <button type="button" data-zoom-action="close" class="px-3 py-1 rounded-lg bg-slate-800 hover:bg-slate-900 text-white text-xs font-bold ml-1">Tutup ✕</button>
+        </div>
+      </div>
+      <div class="overflow-auto flex-1 max-h-[78vh] bg-slate-50 rounded-xl border border-slate-200 p-2 flex items-center justify-center">
+        <img src="${esc(imgUrl)}" alt="${esc(title || 'Gambar Soal')}" class="max-h-[74vh] w-auto object-contain rounded-lg transition-transform duration-150 cursor-zoom-in" style="transform-origin: center center;" />
       </div>
     </div>
   `;
+
+  const imgEl = overlay.querySelector('img');
+  const resetBtn = overlay.querySelector('[data-zoom-action="reset"]');
+  const applyZoom = () => {
+    if (!imgEl) return;
+    imgEl.style.transform = `scale(${zoomScale})`;
+    imgEl.style.cursor = zoomScale > 1 ? 'zoom-out' : 'zoom-in';
+    if (resetBtn) resetBtn.textContent = `${Math.round(zoomScale * 100)}%`;
+  };
+
   const close = () => overlay.remove();
   overlay.addEventListener('click', close);
-  overlay.querySelector('button')?.addEventListener('click', close);
-  document.body.appendChild(overlay);
+  overlay.querySelector('[data-zoom-action="close"]')?.addEventListener('click', close);
+  overlay.querySelector('[data-zoom-action="in"]')?.addEventListener('click', () => {
+    zoomScale = Math.min(3, Number((zoomScale + 0.35).toFixed(2)));
+    applyZoom();
+  });
+  overlay.querySelector('[data-zoom-action="out"]')?.addEventListener('click', () => {
+    zoomScale = Math.max(0.65, Number((zoomScale - 0.35).toFixed(2)));
+    applyZoom();
+  });
+  resetBtn?.addEventListener('click', () => {
+    zoomScale = 1;
+    applyZoom();
+  });
+  imgEl?.addEventListener('click', () => {
+    zoomScale = zoomScale > 1 ? 1 : 1.75;
+    applyZoom();
+  });
+
+  (document.getElementById('cbt-app-shell') || document.body).appendChild(overlay);
 }
+
+// Memungkinkan zoom untuk seluruh gambar yang disisipkan di dalam teks wacana/pertanyaan/opsi saat ujian siswa
+document.addEventListener('click', (e) => {
+  if (!isStudentActivelyTakingExam()) return;
+  const img = e.target?.closest?.('#student-exam-view .cbt-rich-content img');
+  if (!img || !img.src) return;
+  e.preventDefault();
+  e.stopPropagation();
+  openStimulusZoom(img.src, img.alt || 'Gambar Soal');
+});
 
 function promptSubmitStudentExam() {
   const total = STATE.examSoal.length;
@@ -5444,7 +5494,10 @@ function renderSiswaPortal() {
                 </div>
                 <h3 class="font-extrabold text-slate-900 text-base sm:text-lg mb-3">${esc(stimulus.judul)}</h3>
                 ${stimulus.gambar_url ? `
-                  <div class="mb-4 rounded-xl overflow-hidden border border-amber-200 bg-white p-2 text-center group">
+                  <div onclick="CBT.openStimulusZoom(this.dataset.zoomSrc, this.dataset.zoomTitle)"
+                    data-zoom-src="${esc(stimulus.gambar_url)}"
+                    data-zoom-title="${esc(stimulus.judul || 'Gambar Stimulus')}"
+                    class="mb-4 rounded-xl overflow-hidden border border-amber-200 bg-white p-2 text-center group cursor-pointer hover:border-amber-400 transition">
                     <img src="${esc(stimulus.gambar_url)}"
                       onerror="this.style.display='none'"
                       alt="${esc(stimulus.judul || 'Gambar Stimulus')}"
