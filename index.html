@@ -896,6 +896,7 @@ const STATE = {
   selectedMapelId: '',
   selectedKelasFilter: 'Semua',
   selectedRuangFilter: 'Semua',
+  showFinishedMonitoring: false,
   selectedSiswaIds: [],
   koreksiHasilId: null,
   editSoalId: null,
@@ -3528,6 +3529,7 @@ async function proktorBulkResetLockedLogins(fixedRuangId = null) {
   const enforceSchoolId = STATE.role === 'proktor' ? STATE.user.sekolah_id : null;
   const targets = getScopedJadwalList().filter(j => {
     if (j.status_ujian !== 'Terkunci') return false;
+    if (!isJadwalLiveActiveMapel(j)) return false;
     if (fixedRuangId && j.ruang_id !== fixedRuangId) return false;
     return true;
   });
@@ -3597,6 +3599,51 @@ async function proktorResetSesi(jadwalId, siswaId, mapelId) {
       });
     },
     "Ya, Reset Sesi",
+    true
+  );
+}
+
+function isJadwalLiveActiveMapel(j) {
+  if (!j || !j.mapel_id) return false;
+  const mapel = (STATE.mapelList || []).find(m => String(m.id) === String(j.mapel_id));
+  if (!mapel) return false;
+  if (String(mapel.status || '').toLowerCase() !== 'aktif') return false;
+  const guard = evaluateMapelAccessGuard(mapel);
+  if (guard.blocked && !guard.notStartedYet) return false;
+  return true;
+}
+
+async function clearMonitoringHistory(fixedRuangId = null) {
+  const enforceSchoolId = STATE.role === 'proktor' ? STATE.user.sekolah_id : null;
+  const targets = getScopedJadwalList().filter(j => {
+    if (fixedRuangId && j.ruang_id !== fixedRuangId) return false;
+    if (!fixedRuangId && STATE.selectedRuangFilter !== 'Semua' && j.ruang_id !== STATE.selectedRuangFilter) return false;
+    return j.status_ujian === 'Selesai' || !isJadwalLiveActiveMapel(j);
+  });
+
+  if (!targets.length) {
+    return notify("Tidak ada riwayat peserta selesai atau ujian berakhir untuk dibersihkan.", "info");
+  }
+
+  askConfirm(
+    "Bersihkan Riwayat Status Peserta Live",
+    `Hapus ${targets.length} catatan riwayat monitoring (peserta yang sudah selesai atau dari paket ujian yang ditutup/berakhir)? Bank Soal dan Rekap Nilai siswa TIDAK akan terhapus.`,
+    async () => {
+      await runWithBusyLock('clear-monitoring-history', async () => {
+        try {
+          const targetIds = targets.map(j => j.id).filter(Boolean);
+          await dbDelete('jadwal_peserta', targetIds, enforceSchoolId);
+          const idSet = new Set(targetIds.map(String));
+          STATE.jadwalList = (STATE.jadwalList || []).filter(j => !idSet.has(String(j.id)));
+          STATE.showFinishedMonitoring = false;
+          render();
+          notify(`${targetIds.length} riwayat monitoring berhasil dibersihkan. Bank Soal & Rekap Nilai tetap aman.`, "success");
+        } catch (err) {
+          notify("Gagal membersihkan riwayat monitoring: " + err.message, "error");
+        }
+      });
+    },
+    "Ya, Bersihkan Riwayat",
     true
   );
 }
@@ -5993,18 +6040,25 @@ function renderPenelaahPortal() {
 
 function renderMonitoringSection(fixedRuangId = null) {
   const scopedJadwal = getScopedJadwalList();
-  const rows = scopedJadwal.filter(j => {
+  const allRoomRows = scopedJadwal.filter(j => {
     if (fixedRuangId && j.ruang_id !== fixedRuangId) return false;
     if (!fixedRuangId && STATE.selectedRuangFilter !== 'Semua' && j.ruang_id !== STATE.selectedRuangFilter) return false;
     return true;
   });
 
+  const activeRows = allRoomRows.filter(isJadwalLiveActiveMapel);
+  const staleRows = allRoomRows.filter(j => !isJadwalLiveActiveMapel(j));
+
   const stats = {
-    belum: rows.filter(r => r.status_ujian === 'Belum Mulai').length,
-    sedang: rows.filter(r => r.status_ujian === 'Sedang Mengerjakan').length,
-    terkunci: rows.filter(r => r.status_ujian === 'Terkunci').length,
-    selesai: rows.filter(r => r.status_ujian === 'Selesai').length
+    belum: activeRows.filter(r => r.status_ujian === 'Belum Mulai').length,
+    sedang: activeRows.filter(r => r.status_ujian === 'Sedang Mengerjakan').length,
+    terkunci: activeRows.filter(r => r.status_ujian === 'Terkunci').length,
+    selesai: activeRows.filter(r => r.status_ujian === 'Selesai').length
   };
+  const cleanableCount = stats.selesai + staleRows.length;
+  const rows = STATE.showFinishedMonitoring
+    ? activeRows
+    : activeRows.filter(r => r.status_ujian !== 'Selesai');
   const isAdmin = STATE.role === 'admin';
   const acCfg = getAntiCheatConfig();
 
@@ -6064,6 +6118,21 @@ function renderMonitoringSection(fixedRuangId = null) {
                 🔓 Reset Login Terkunci (${stats.terkunci})
               </button>
             ` : ''}
+            ${stats.selesai > 0 ? `
+              <button type="button" onclick="CBT.toggleShowFinishedMonitoring()"
+                class="px-3.5 py-2 rounded-xl text-xs font-extrabold transition border ${STATE.showFinishedMonitoring
+                  ? 'bg-emerald-600 hover:bg-emerald-700 text-white border-emerald-600 shadow-xs'
+                  : 'bg-emerald-50 hover:bg-emerald-100 text-emerald-800 border-emerald-200'}">
+                ${STATE.showFinishedMonitoring ? `🙈 Sembunyikan Selesai (${stats.selesai})` : `👁 Lihat Selesai (${stats.selesai})`}
+              </button>
+            ` : ''}
+            ${cleanableCount > 0 ? `
+              <button type="button" onclick="CBT.clearMonitoringHistory(${fixedRuangId ? `'${fixedRuangId}'` : 'null'})"
+                title="Bersihkan riwayat peserta selesai/ujian berakhir tanpa menghapus Bank Soal & Rekap Nilai"
+                class="px-3.5 py-2 rounded-xl bg-red-50 hover:bg-red-100 text-red-700 border border-red-200 text-xs font-extrabold transition">
+                🗑 Bersihkan Riwayat (${cleanableCount})
+              </button>
+            ` : ''}
             <button onclick="CBT.refreshData()" class="px-3.5 py-2 rounded-xl bg-slate-100 hover:bg-slate-200 text-xs font-extrabold text-slate-700">↻ Refresh Data</button>
           </div>
         </div>
@@ -6083,7 +6152,11 @@ function renderMonitoringSection(fixedRuangId = null) {
             </thead>
             <tbody class="divide-y divide-slate-100">
               ${rows.length === 0 ? `
-                <tr><td colspan="7" class="p-6 text-center text-slate-400">Belum ada peserta terjadwal pada cakupan sekolah/ruang ini.</td></tr>
+                <tr><td colspan="7" class="p-6 text-center text-slate-400">
+                  ${stats.selesai > 0 && !STATE.showFinishedMonitoring
+                    ? `Seluruh peserta aktif telah selesai ujian. Klik <strong>Lihat Selesai (${stats.selesai})</strong> untuk meninjau atau <strong>Bersihkan Riwayat</strong> untuk mengosongkan daftar.`
+                    : `Belum ada peserta aktif terjadwal pada cakupan sekolah/ruang ini.`}
+                </td></tr>
               ` : rows.map(j => {
                 const s = STATE.siswaList.find(x => x.id === j.siswa_id) || {};
                 const sek = getSekolahById(j.sekolah_id || s.sekolah_id);
@@ -8429,6 +8502,8 @@ window.CBT = {
   unlockLogin: proktorResetLogin,
   bulkResetLogin: proktorBulkResetLockedLogins,
   resetSesi: proktorResetSesi,
+  toggleShowFinishedMonitoring: () => { STATE.showFinishedMonitoring = !STATE.showFinishedMonitoring; render(); },
+  clearMonitoringHistory,
   toggleAntiCheat: () => {
     if (STATE.role !== 'admin') return notify("Pengaturan Anti-Cheat hanya dapat diubah oleh akun Administrator.", "error");
     const cur = getAntiCheatConfig();
