@@ -772,6 +772,8 @@ const MOCK_DB = IS_PREVIEW ? {
       npsn: "20506432",
       kecamatan: "Kecamatan Turi, Kabupaten Lamongan",
       logo_url: "",
+      portal_logo_url: "",
+      portal_name: "UJIAKU",
       app_badge: "PUSDATIN • ANBK",
       app_subtitle: "Sistem Asesmen Berbasis Komputer",
       token_aktif: "SAS2026",
@@ -785,6 +787,8 @@ const MOCK_DB = IS_PREVIEW ? {
       npsn: "20506499",
       kecamatan: "Kecamatan Turi, Kabupaten Lamongan",
       logo_url: "",
+      portal_logo_url: "",
+      portal_name: "UJIAKU",
       app_badge: "PUSDATIN • ANBK",
       app_subtitle: "Sistem Asesmen Berbasis Komputer",
       token_aktif: "SKMJ26",
@@ -1423,6 +1427,22 @@ function getPortalLoginLogo() {
   return getPortalLoginLogoRaw() || DEFAULT_SHIELD_SVG;
 }
 
+function getPortalLoginName() {
+  const list = STATE.sekolahList || [];
+  const customInDb = list.find(sk => {
+    const n = String(sk?.portal_name || '').trim();
+    return n && n.toUpperCase() !== 'UJIAKU';
+  });
+  if (customInDb) return String(customInDb.portal_name).trim();
+  const firstInDb = list.find(sk => String(sk?.portal_name || '').trim());
+  if (firstInDb) return String(firstInDb.portal_name).trim();
+  try {
+    const local = localStorage.getItem('cbt_portal_login_name');
+    if (local && local.trim()) return local.trim();
+  } catch (_) {}
+  return 'UJIAKU';
+}
+
 function getMapelSchoolIds(mapel) {
   if (!mapel) return [];
   if (Array.isArray(mapel.sekolah_ids) && mapel.sekolah_ids.length > 0) {
@@ -1781,6 +1801,7 @@ async function loadInitialData() {
         kecamatan: '',
         logo_url: '',
         portal_logo_url: '',
+        portal_name: 'UJIAKU',
         app_badge: 'PUSDATIN • ANBK',
         app_subtitle: 'Sistem Asesmen Berbasis Komputer',
         token_aktif: '',
@@ -1797,6 +1818,13 @@ async function loadInitialData() {
     const dbPortalLogo = STATE.sekolahList.find(sk => String(sk.portal_logo_url || '').trim())?.portal_logo_url;
     if (dbPortalLogo) {
       try { localStorage.setItem('cbt_portal_login_logo', String(dbPortalLogo).trim()); } catch (_) {}
+    }
+    const dbPortalName = STATE.sekolahList.find(sk => {
+      const n = String(sk.portal_name || '').trim();
+      return n && n.toUpperCase() !== 'UJIAKU';
+    })?.portal_name || STATE.sekolahList.find(sk => String(sk.portal_name || '').trim())?.portal_name;
+    if (dbPortalName) {
+      try { localStorage.setItem('cbt_portal_login_name', String(dbPortalName).trim()); } catch (_) {}
     }
     if (!STATE.activeSekolahId && STATE.sekolahList.length > 0) {
       STATE.activeSekolahId = STATE.sekolahList[0].id;
@@ -3595,32 +3623,95 @@ async function updateTokenSekolah(e) {
 
 async function savePortalLoginLogo(e) {
   e.preventDefault();
+  if (STATE.role !== 'admin') {
+    return notify("Pengaturan tampilan Portal Login Awal hanya dapat diubah oleh Administrator.", "error");
+  }
   const fd = new FormData(e.target);
   const url = String(fd.get('portal_logo_url') || '').trim();
+  const portalName = String(fd.get('portal_name') || 'UJIAKU').trim() || 'UJIAKU';
   try {
-    try { localStorage.setItem('cbt_portal_login_logo', url); } catch (_) {}
-    if (STATE.sekolahList.length > 0) {
-      await dbUpdate('pengaturan_sekolah', STATE.sekolahList[0].id, { portal_logo_url: url }).catch(() => {});
-      STATE.sekolahList[0].portal_logo_url = url;
+    try {
+      localStorage.setItem('cbt_portal_login_logo', url);
+      localStorage.setItem('cbt_portal_login_name', portalName);
+    } catch (_) {}
+
+    let nameColumnMissing = false;
+    const allSchoolIds = (STATE.sekolahList || []).map(sk => sk.id).filter(Boolean);
+    if (IS_PREVIEW) {
+      (MOCK_DB.pengaturan_sekolah || []).forEach(sk => {
+        sk.portal_logo_url = url;
+        sk.portal_name = portalName;
+      });
+    } else if (sb && allSchoolIds.length > 0) {
+      for (const batchIds of chunkArray(allSchoolIds, CHUNK_SIZE)) {
+        const { error } = await sb.from('pengaturan_sekolah')
+          .update({ portal_logo_url: url, portal_name: portalName })
+          .in('id', batchIds);
+        if (error) {
+          const msg = String(error.message || '');
+          if (msg.includes('portal_name') || msg.includes('schema cache')) {
+            nameColumnMissing = true;
+            const { error: errLogoOnly } = await sb.from('pengaturan_sekolah')
+              .update({ portal_logo_url: url })
+              .in('id', batchIds);
+            if (errLogoOnly) throw errLogoOnly;
+          } else {
+            throw error;
+          }
+        }
+      }
     }
+    STATE.sekolahList.forEach(sk => {
+      sk.portal_logo_url = url;
+      sk.portal_name = portalName;
+    });
     render();
-    notify("Logo Portal Login Awal berhasil disimpan.", "success");
+    if (nameColumnMissing) {
+      notify(`Nama Portal "${portalName}" & Logo tersimpan lokal. Jalankan Skrip Update SQL Supabase agar sinkron di semua perangkat.`, "info");
+    } else {
+      notify(`Tampilan Portal Login Awal ("${portalName}") berhasil disimpan.`, "success");
+    }
   } catch (err) {
-    notify("Gagal menyimpan logo portal: " + err.message, "error");
+    notify("Gagal menyimpan tampilan portal login: " + err.message, "error");
   }
 }
 
 async function resetPortalLoginLogo() {
+  if (STATE.role !== 'admin') {
+    return notify("Pengaturan tampilan Portal Login Awal hanya dapat diubah oleh Administrator.", "error");
+  }
   try {
-    try { localStorage.removeItem('cbt_portal_login_logo'); } catch (_) {}
-    if (STATE.sekolahList.length > 0) {
-      await dbUpdate('pengaturan_sekolah', STATE.sekolahList[0].id, { portal_logo_url: '' }).catch(() => {});
-      STATE.sekolahList.forEach(sk => { sk.portal_logo_url = ''; });
+    try {
+      localStorage.removeItem('cbt_portal_login_logo');
+      localStorage.removeItem('cbt_portal_login_name');
+    } catch (_) {}
+    const allSchoolIds = (STATE.sekolahList || []).map(sk => sk.id).filter(Boolean);
+    if (IS_PREVIEW) {
+      (MOCK_DB.pengaturan_sekolah || []).forEach(sk => {
+        sk.portal_logo_url = '';
+        sk.portal_name = 'UJIAKU';
+      });
+    } else if (sb && allSchoolIds.length > 0) {
+      for (const batchIds of chunkArray(allSchoolIds, CHUNK_SIZE)) {
+        const { error } = await sb.from('pengaturan_sekolah')
+          .update({ portal_logo_url: '', portal_name: 'UJIAKU' })
+          .in('id', batchIds);
+        if (error) {
+          await sb.from('pengaturan_sekolah')
+            .update({ portal_logo_url: '' })
+            .in('id', batchIds)
+            .catch(() => {});
+        }
+      }
     }
+    STATE.sekolahList.forEach(sk => {
+      sk.portal_logo_url = '';
+      sk.portal_name = 'UJIAKU';
+    });
     render();
-    notify("Logo Portal Login dikembalikan ke bawaan.", "info");
+    notify("Logo & Nama Portal Login dikembalikan ke bawaan (UJIAKU).", "info");
   } catch (err) {
-    notify("Gagal reset logo portal: " + err.message, "error");
+    notify("Gagal reset tampilan portal login: " + err.message, "error");
   }
 }
 
@@ -5205,6 +5296,7 @@ function renderHeaderPusdatin(subtitle, rightHtml = '') {
 
 function renderLoginScreen() {
   const initLogo = getPortalLoginLogo();
+  const portalName = getPortalLoginName();
   const tab = STATE.loginTab === 'pengelola' || STATE.loginTab === 'admin' || STATE.loginTab === 'proktor'
     ? 'pengelola'
     : 'siswa';
@@ -5223,7 +5315,7 @@ function renderLoginScreen() {
                   alt="Logo CBT" class="w-full h-full object-contain rounded-full" />
               </div>
               <div class="min-w-0">
-                <h1 class="text-sm sm:text-base font-extrabold tracking-wide uppercase leading-tight truncate">PUSDATIN • UJIAKU</h1>
+                <h1 class="text-sm sm:text-base font-extrabold tracking-wide uppercase leading-tight truncate">PUSDATIN • ${esc(portalName)}</h1>
                 <p class="text-[11px] sm:text-xs text-blue-100/90 font-medium tracking-wider uppercase truncate">APLIKASI CBT MULTI-SEKOLAH</p>
               </div>
             </div>
@@ -5337,7 +5429,7 @@ function renderLoginScreen() {
       </div>
 
       <footer class="text-center py-4 text-[11px] text-slate-400">
-        &copy; 2026 <strong class="text-slate-600">UJIAKU CBT</strong> • Platform Asesmen Multi-Sekolah oleh <strong class="text-slate-600">alfian tech</strong>
+        &copy; 2026 <strong class="text-slate-600">${esc(portalName)} CBT</strong> • Platform Asesmen Multi-Sekolah oleh <strong class="text-slate-600">alfian tech</strong>
       </footer>
     </div>
   `;
@@ -6169,7 +6261,7 @@ function renderAdminContent() {
         <form id="form-portal-logo" onsubmit="CBT.savePortalLoginLogo(event)" class="glass-panel rounded-2xl p-5 shadow-sm space-y-3 text-xs border-blue-200/80">
           <div class="flex flex-wrap items-center justify-between gap-2 border-b pb-2.5">
             <div>
-              <h3 class="text-sm font-extrabold text-slate-900">Logo Portal Login Awal (Umum — Bukan Logo Sekolah)</h3>
+              <h3 class="text-sm font-extrabold text-slate-900">Logo &amp; Nama Portal Login Awal (Umum — Bukan Logo Sekolah)</h3>
               <p class="text-[11px] text-slate-500">Hanya tampil di halaman Login Awal untuk semua sekolah. Setelah login, logo otomatis berganti ke logo sekolah masing-masing.</p>
             </div>
             <label class="px-3 py-1.5 rounded-xl bg-slate-200 hover:bg-slate-300 text-slate-800 font-bold text-[11px] cursor-pointer shrink-0">
@@ -6183,17 +6275,25 @@ function renderAdminContent() {
                 onerror="this.onerror=null;this.src='${DEFAULT_SHIELD_SVG}'"
                 alt="Preview Logo Portal Login" class="w-full h-full object-contain" />
             </div>
-            <div class="flex-1 w-full space-y-1.5">
-              <label class="font-bold text-slate-700 block">URL Logo Portal Login (Disarankan URL eksternal agar hemat kuota Egress)</label>
-              <input name="portal_logo_url" value="${esc(getPortalLoginLogoRaw())}"
-                oninput="CBT.onSchoolLogoInput('portal-login', this.value)"
-                placeholder="https://.../logo-ujiaku.png (kosongkan untuk logo bawaan CBT)"
-                class="w-full px-3 py-2 rounded-xl border bg-white" />
+            <div class="flex-1 w-full grid grid-cols-1 sm:grid-cols-12 gap-2.5">
+              <div class="sm:col-span-5 space-y-1">
+                <label class="font-bold text-slate-700 block">Nama Portal Login (Pengganti "UJIAKU")</label>
+                <input name="portal_name" value="${esc(getPortalLoginName())}" required
+                  placeholder="Contoh: UJIAKU / TRYOUT TKA / ANBK"
+                  class="w-full px-3 py-2 rounded-xl border bg-white font-extrabold uppercase" />
+              </div>
+              <div class="sm:col-span-7 space-y-1">
+                <label class="font-bold text-slate-700 block">URL Logo Portal Login (Disarankan URL eksternal agar hemat kuota Egress)</label>
+                <input name="portal_logo_url" value="${esc(getPortalLoginLogoRaw())}"
+                  oninput="CBT.onSchoolLogoInput('portal-login', this.value)"
+                  placeholder="https://.../logo-portal.png (kosongkan untuk logo bawaan CBT)"
+                  class="w-full px-3 py-2 rounded-xl border bg-white" />
+              </div>
             </div>
           </div>
           <div class="flex flex-wrap justify-end gap-2">
             <button type="button" onclick="CBT.resetPortalLoginLogo()" class="px-4 py-2 rounded-xl bg-slate-100 hover:bg-slate-200 text-slate-700 font-bold">Reset Bawaan</button>
-            <button type="submit" class="px-5 py-2 rounded-xl bg-blue-700 hover:bg-blue-800 text-white font-bold shadow">Simpan Logo Login</button>
+            <button type="submit" class="px-5 py-2 rounded-xl bg-blue-700 hover:bg-blue-800 text-white font-bold shadow">Simpan Tampilan Login</button>
           </div>
         </form>
 
@@ -7630,6 +7730,7 @@ CREATE TABLE IF NOT EXISTS public.pengaturan_sekolah (
     kecamatan TEXT DEFAULT '',
     logo_url TEXT DEFAULT '',
     portal_logo_url TEXT DEFAULT '',
+    portal_name TEXT DEFAULT 'UJIAKU',
     app_badge TEXT DEFAULT 'PUSDATIN • ANBK',
     app_subtitle TEXT DEFAULT 'Sistem Asesmen Berbasis Komputer',
     token_aktif TEXT NOT NULL DEFAULT 'SAS2026',
@@ -7641,6 +7742,7 @@ CREATE TABLE IF NOT EXISTS public.pengaturan_sekolah (
 );
 
 ALTER TABLE public.pengaturan_sekolah ADD COLUMN IF NOT EXISTS portal_logo_url TEXT DEFAULT '';
+ALTER TABLE public.pengaturan_sekolah ADD COLUMN IF NOT EXISTS portal_name TEXT DEFAULT 'UJIAKU';
 ALTER TABLE public.pengaturan_sekolah ADD COLUMN IF NOT EXISTS anticheat_enabled BOOLEAN NOT NULL DEFAULT true;
 ALTER TABLE public.pengaturan_sekolah ADD COLUMN IF NOT EXISTS anticheat_max_pelanggaran INTEGER NOT NULL DEFAULT 3;
 
