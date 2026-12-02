@@ -1967,6 +1967,16 @@ async function loadInitialData() {
   }
 }
 
+function cleanupResetStudentLocalDrafts(siswaId) {
+  if (!siswaId) return;
+  const hasilMapelIds = new Set((STATE.hasilList || []).map(h => String(h.mapel_id)));
+  (STATE.jadwalList || []).forEach(j => {
+    if (j.status_ujian === 'Belum Mulai' && !hasilMapelIds.has(String(j.mapel_id))) {
+      try { localStorage.removeItem(getDraftStorageKey(siswaId, j.mapel_id)); } catch (_) {}
+    }
+  });
+}
+
 async function loadStudentScopedData(siswa) {
   const schoolId = siswa.sekolah_id;
   const studentSchool = getSekolahById(schoolId);
@@ -1982,6 +1992,7 @@ async function loadStudentScopedData(siswa) {
     );
     STATE.jadwalList = myJadwal;
     STATE.hasilList = JSON.parse(JSON.stringify(MOCK_DB.hasil_ujian || [])).filter(h => h.siswa_id === siswa.id);
+    cleanupResetStudentLocalDrafts(siswa.id);
     return;
   }
 
@@ -2006,6 +2017,7 @@ async function loadStudentScopedData(siswa) {
   );
   STATE.jadwalList = jadwalRes.data || [];
   STATE.hasilList = hasilRes.data || [];
+  cleanupResetStudentLocalDrafts(siswa.id);
 }
 
 async function loadRoleScopedData() {
@@ -2211,14 +2223,17 @@ async function pollStudentKonfirmasiLite() {
 
   if (IS_PREVIEW) {
     const latestJadwal = JSON.parse(JSON.stringify(MOCK_DB.jadwal_peserta || [])).filter(j => j.siswa_id === siswaId);
+    const latestHasil = JSON.parse(JSON.stringify(MOCK_DB.hasil_ujian || [])).filter(h => h.siswa_id === siswaId);
     const assignedIds = new Set(latestJadwal.map(j => String(j.mapel_id)));
     const latestMapel = JSON.parse(JSON.stringify(MOCK_DB.mapel || [])).filter(
       m => isMapelForSchool(m, schoolId) || assignedIds.has(String(m.id))
     );
-    const prevSnap = JSON.stringify({ m: STATE.mapelList, j: STATE.jadwalList });
+    const prevSnap = JSON.stringify({ m: STATE.mapelList, j: STATE.jadwalList, h: STATE.hasilList });
     STATE.jadwalList = latestJadwal;
     STATE.mapelList = latestMapel;
-    if (prevSnap !== JSON.stringify({ m: STATE.mapelList, j: STATE.jadwalList })) {
+    STATE.hasilList = latestHasil;
+    cleanupResetStudentLocalDrafts(siswaId);
+    if (prevSnap !== JSON.stringify({ m: STATE.mapelList, j: STATE.jadwalList, h: STATE.hasilList })) {
       startKonfirmasiScheduleWatcher();
       render();
     }
@@ -2227,13 +2242,15 @@ async function pollStudentKonfirmasiLite() {
 
   if (!sb) return;
   const mapelCols = 'id,sekolah_id,sekolah_ids,kode_mapel,nama_mapel,kelas_target,durasi_menit,tanggal_mulai,jam_mulai,jam_selesai,acak_soal,acak_opsi,status,updated_at';
-  const [mRes, jRes] = await Promise.all([
+  const [mRes, jRes, hRes] = await Promise.all([
     sb.from('mapel').select(mapelCols),
-    sb.from('jadwal_peserta').select('id,sekolah_id,siswa_id,mapel_id,ruang_id,sesi_id,status_ujian,pelanggaran').eq('siswa_id', siswaId)
+    sb.from('jadwal_peserta').select('id,sekolah_id,siswa_id,mapel_id,ruang_id,sesi_id,status_ujian,pelanggaran').eq('siswa_id', siswaId),
+    sb.from('hasil_ujian').select('id,siswa_id,mapel_id,status').eq('siswa_id', siswaId)
   ]);
 
-  if (mRes.error || jRes.error) return;
+  if (mRes.error || jRes.error || hRes.error) return;
   const latestJadwal = jRes.data || [];
+  const latestHasil = hRes.data || [];
   const assignedIds = new Set(latestJadwal.map(j => String(j.mapel_id)));
   const latestMapel = (mRes.data || []).filter(
     m => isMapelForSchool(m, schoolId) || assignedIds.has(String(m.id))
@@ -2241,15 +2258,19 @@ async function pollStudentKonfirmasiLite() {
 
   const prevSnap = JSON.stringify({
     m: (STATE.mapelList || []).map(x => `${x.id}:${x.status}:${x.tanggal_mulai}:${x.jam_mulai}:${x.jam_selesai}:${x.updated_at || ''}`),
-    j: (STATE.jadwalList || []).map(x => `${x.id}:${x.mapel_id}:${x.status_ujian}:${x.pelanggaran}`)
+    j: (STATE.jadwalList || []).map(x => `${x.id}:${x.mapel_id}:${x.status_ujian}:${x.pelanggaran}`),
+    h: (STATE.hasilList || []).map(x => `${x.id}:${x.mapel_id}:${x.status || ''}`)
   });
 
   STATE.jadwalList = latestJadwal;
   STATE.mapelList = latestMapel;
+  STATE.hasilList = latestHasil;
+  cleanupResetStudentLocalDrafts(siswaId);
 
   const nextSnap = JSON.stringify({
     m: latestMapel.map(x => `${x.id}:${x.status}:${x.tanggal_mulai}:${x.jam_mulai}:${x.jam_selesai}:${x.updated_at || ''}`),
-    j: latestJadwal.map(x => `${x.id}:${x.mapel_id}:${x.status_ujian}:${x.pelanggaran}`)
+    j: latestJadwal.map(x => `${x.id}:${x.mapel_id}:${x.status_ujian}:${x.pelanggaran}`),
+    h: latestHasil.map(x => `${x.id}:${x.mapel_id}:${x.status || ''}`)
   });
 
   if (prevSnap !== nextSnap) {
@@ -2357,9 +2378,10 @@ async function syncLiveMonitoringAndHasil({ includeHasil = false, silent = true,
   const lockedSchoolId = STATE.role === 'proktor' ? STATE.user.sekolah_id : null;
   try {
     const jadwalCols = 'id,sekolah_id,siswa_id,mapel_id,ruang_id,sesi_id,status_ujian,pelanggaran';
+    const hasilLiteCols = 'id,sekolah_id,siswa_id,mapel_id,status';
     const [latestJadwal, latestHasil] = await Promise.all([
       dbSelect('jadwal_peserta', null, lockedSchoolId, jadwalCols),
-      includeHasil ? dbSelect('hasil_ujian', null, lockedSchoolId) : Promise.resolve(null)
+      dbSelect('hasil_ujian', null, lockedSchoolId, includeHasil ? '*' : hasilLiteCols)
     ]);
 
     const prevJadwalSnap = JSON.stringify(
@@ -2372,15 +2394,31 @@ async function syncLiveMonitoringAndHasil({ includeHasil = false, silent = true,
     let changed = prevJadwalSnap !== nextJadwalSnap;
     STATE.jadwalList = latestJadwal;
 
-    if (includeHasil && Array.isArray(latestHasil)) {
-      const prevHasilSnap = JSON.stringify(
-        (STATE.hasilList || []).map(h => `${h.id}:${h.skor_akhir}:${h.status}:${h.waktu_selesai || ''}`)
-      );
-      const nextHasilSnap = JSON.stringify(
-        latestHasil.map(h => `${h.id}:${h.skor_akhir}:${h.status}:${h.waktu_selesai || ''}`)
-      );
-      if (prevHasilSnap !== nextHasilSnap) changed = true;
-      STATE.hasilList = latestHasil;
+    if (Array.isArray(latestHasil)) {
+      if (includeHasil) {
+        const prevHasilSnap = JSON.stringify(
+          (STATE.hasilList || []).map(h => `${h.id}:${h.skor_akhir}:${h.status}:${h.waktu_selesai || ''}`)
+        );
+        const nextHasilSnap = JSON.stringify(
+          latestHasil.map(h => `${h.id}:${h.skor_akhir}:${h.status}:${h.waktu_selesai || ''}`)
+        );
+        if (prevHasilSnap !== nextHasilSnap) changed = true;
+        STATE.hasilList = latestHasil;
+      } else {
+        const prevLiteSnap = JSON.stringify(
+          (STATE.hasilList || []).map(h => `${h.id}:${h.siswa_id}:${h.mapel_id}:${h.status || ''}`)
+        );
+        const existingById = new Map((STATE.hasilList || []).map(h => [String(h.id), h]));
+        const mergedHasil = latestHasil.map(h => {
+          const prev = existingById.get(String(h.id));
+          return prev ? { ...prev, ...h } : h;
+        });
+        const nextLiteSnap = JSON.stringify(
+          mergedHasil.map(h => `${h.id}:${h.siswa_id}:${h.mapel_id}:${h.status || ''}`)
+        );
+        if (prevLiteSnap !== nextLiteSnap) changed = true;
+        STATE.hasilList = mergedHasil;
+      }
     }
 
     const activeTag = document.activeElement?.tagName || '';
@@ -3576,7 +3614,13 @@ async function executeSubmitExam(isAuto = false, autoReason = '') {
         waktu_selesai: nowIso
       };
 
-      await dbUpsert('hasil_ujian', payloadHasil, 'siswa_id,mapel_id');
+      const savedHasilRows = await dbUpsert('hasil_ujian', payloadHasil, 'siswa_id,mapel_id');
+      const savedHasilRow = (savedHasilRows && savedHasilRows[0]) || payloadHasil;
+      const hIdx = (STATE.hasilList || []).findIndex(
+        h => String(h.siswa_id) === String(STATE.user.id) && String(h.mapel_id) === String(mapel.id)
+      );
+      if (hIdx >= 0) STATE.hasilList[hIdx] = { ...STATE.hasilList[hIdx], ...savedHasilRow };
+      else STATE.hasilList.push(savedHasilRow);
 
       const jadwal = (STATE.jadwalList || []).find(j => String(j.mapel_id) === String(mapel.id));
       if (jadwal && jadwal.id) {
@@ -3726,35 +3770,80 @@ async function proktorBulkResetLockedLogins(fixedRuangId = null) {
 async function proktorResetSesi(jadwalId, siswaId, mapelId) {
   const s = STATE.siswaList.find(x => String(x.id) === String(siswaId));
   const enforceSchoolId = STATE.role === 'proktor' ? STATE.user.sekolah_id : null;
+  const existingJadwal = (STATE.jadwalList || []).find(
+    x => (jadwalId && !String(jadwalId).startsWith('hasil_') && String(x.id) === String(jadwalId)) ||
+         (String(x.siswa_id) === String(siswaId) && String(x.mapel_id) === String(mapelId))
+  );
+  const targetSchoolId = enforceSchoolId || existingJadwal?.sekolah_id || s?.sekolah_id || null;
 
   askConfirm(
     "Konfirmasi Reset Sesi Ujian (Ulang dari Awal)",
     `PERHATIAN: Reset Sesi untuk ${s?.nama_lengkap || 'peserta ini'} akan menghapus jawaban & hasil ujian sebelumnya sehingga peserta mengulang dari nol. Lanjutkan?`,
     async () => {
-      await runWithBusyLock(`reset-sesi-${jadwalId}`, async () => {
+      await runWithBusyLock(`reset-sesi-${siswaId}-${mapelId}`, async () => {
         try {
-          await dbUpdate('jadwal_peserta', jadwalId, {
-            status_ujian: 'Belum Mulai',
-            pelanggaran: 0,
-            ...(STATE.cloudDraftColumnMissing ? {} : { draft_jawaban: null })
-          }, enforceSchoolId).catch(async () => {
-            await dbUpdate('jadwal_peserta', jadwalId, { status_ujian: 'Belum Mulai', pelanggaran: 0 }, enforceSchoolId);
-          });
-
-          const existingHasil = STATE.hasilList.find(h => String(h.siswa_id) === String(siswaId) && String(h.mapel_id) === String(mapelId));
-          if (existingHasil) {
-            await dbDelete('hasil_ujian', existingHasil.id, enforceSchoolId);
-            STATE.hasilList = STATE.hasilList.filter(h => String(h.id) !== String(existingHasil.id));
+          // 1. Wajib hapus hasil_ujian di database berdasarkan (siswa_id, mapel_id) agar status "Sudah Dikerjakan" terbuka
+          if (IS_PREVIEW) {
+            MOCK_DB.hasil_ujian = (MOCK_DB.hasil_ujian || []).filter(
+              h => !(String(h.siswa_id) === String(siswaId) && String(h.mapel_id) === String(mapelId) &&
+                (!enforceSchoolId || String(h.sekolah_id) === String(enforceSchoolId)))
+            );
+          } else if (sb) {
+            let delQ = sb.from('hasil_ujian').delete().eq('siswa_id', siswaId).eq('mapel_id', mapelId);
+            if (enforceSchoolId) delQ = delQ.eq('sekolah_id', enforceSchoolId);
+            const { error: errDelHasil } = await delQ;
+            if (errDelHasil) throw errDelHasil;
           }
+          STATE.hasilList = (STATE.hasilList || []).filter(
+            h => !(String(h.siswa_id) === String(siswaId) && String(h.mapel_id) === String(mapelId))
+          );
+
+          // 2. Reset jadwal_peserta jika ada, atau buat ulang otomatis jika barisnya sempat terhapus oleh Bersihkan Riwayat
+          const resetPayloadBase = {
+            sekolah_id: targetSchoolId,
+            siswa_id: siswaId,
+            mapel_id: mapelId,
+            ruang_id: existingJadwal?.ruang_id ?? s?.ruang_id ?? null,
+            sesi_id: existingJadwal?.sesi_id ?? s?.sesi_id ?? null,
+            status_ujian: 'Belum Mulai',
+            pelanggaran: 0
+          };
+          const resetPayloadWithDraft = STATE.cloudDraftColumnMissing
+            ? resetPayloadBase
+            : { ...resetPayloadBase, draft_jawaban: null };
+
+          let savedJadwal = null;
+          if (existingJadwal && existingJadwal.id) {
+            await dbUpdate('jadwal_peserta', existingJadwal.id, {
+              status_ujian: 'Belum Mulai',
+              pelanggaran: 0,
+              ...(STATE.cloudDraftColumnMissing ? {} : { draft_jawaban: null })
+            }, enforceSchoolId).catch(async () => {
+              await dbUpdate('jadwal_peserta', existingJadwal.id, { status_ujian: 'Belum Mulai', pelanggaran: 0 }, enforceSchoolId);
+            });
+            savedJadwal = { ...existingJadwal, status_ujian: 'Belum Mulai', pelanggaran: 0, draft_jawaban: null };
+          } else {
+            let upserted = [];
+            try {
+              upserted = await dbUpsert('jadwal_peserta', resetPayloadWithDraft, 'siswa_id,mapel_id');
+            } catch (_) {
+              upserted = await dbUpsert('jadwal_peserta', resetPayloadBase, 'siswa_id,mapel_id');
+            }
+            savedJadwal = (upserted && upserted[0]) || null;
+          }
+
           await setStudentActiveSession(siswaId, null, enforceSchoolId);
           try { localStorage.removeItem(getDraftStorageKey(siswaId, mapelId)); } catch (_) {}
 
-          const j = STATE.jadwalList.find(x => String(x.id) === String(jadwalId));
-          if (j) {
-            j.status_ujian = 'Belum Mulai';
-            j.pelanggaran = 0;
-            j.draft_jawaban = null;
+          if (savedJadwal) {
+            const jIdx = (STATE.jadwalList || []).findIndex(
+              x => String(x.id) === String(savedJadwal.id) ||
+                   (String(x.siswa_id) === String(siswaId) && String(x.mapel_id) === String(mapelId))
+            );
+            if (jIdx >= 0) STATE.jadwalList[jIdx] = savedJadwal;
+            else STATE.jadwalList.push(savedJadwal);
           }
+
           render();
           notify(`Sesi ujian ${s?.nama_lengkap || 'peserta'} berhasil di-reset dari awal.`, "success");
         } catch (err) {
@@ -6220,8 +6309,39 @@ function renderMonitoringSection(fixedRuangId = null) {
     return true;
   });
 
-  const activeRows = allRoomRows.filter(isJadwalLiveActiveMapel);
+  const activeJadwalRows = allRoomRows.filter(isJadwalLiveActiveMapel);
   const staleRows = allRoomRows.filter(j => !isJadwalLiveActiveMapel(j));
+
+  // Gabungkan siswa yang sudah memiliki hasil_ujian pada paket aktif jika baris jadwal_peserta sempat dibersihkan
+  const activeKeySet = new Set(activeJadwalRows.map(j => `${j.siswa_id}_${j.mapel_id}`));
+  const sidFilter = getEffectiveSchoolFilter();
+  const orphanFinishedRows = (STATE.hasilList || []).reduce((acc, h) => {
+    if (!h || !h.siswa_id || !h.mapel_id) return acc;
+    const key = `${h.siswa_id}_${h.mapel_id}`;
+    if (activeKeySet.has(key)) return acc;
+    if (!isJadwalLiveActiveMapel({ mapel_id: h.mapel_id })) return acc;
+    const s = (STATE.siswaList || []).find(x => String(x.id) === String(h.siswa_id));
+    const rowSchoolId = h.sekolah_id || s?.sekolah_id || '';
+    if (sidFilter && sidFilter !== 'ALL' && String(rowSchoolId) !== String(sidFilter)) return acc;
+    const rowRuangId = s?.ruang_id || null;
+    if (fixedRuangId && rowRuangId !== fixedRuangId) return acc;
+    if (!fixedRuangId && STATE.selectedRuangFilter !== 'Semua' && rowRuangId !== STATE.selectedRuangFilter) return acc;
+    activeKeySet.add(key);
+    acc.push({
+      id: `hasil_${h.id}`,
+      _fromHasil: true,
+      sekolah_id: rowSchoolId,
+      siswa_id: h.siswa_id,
+      mapel_id: h.mapel_id,
+      ruang_id: rowRuangId,
+      sesi_id: s?.sesi_id || null,
+      status_ujian: 'Selesai',
+      pelanggaran: 0
+    });
+    return acc;
+  }, []);
+
+  const activeRows = [...activeJadwalRows, ...orphanFinishedRows];
 
   const stats = {
     belum: activeRows.filter(r => r.status_ujian === 'Belum Mulai').length,
@@ -6229,7 +6349,7 @@ function renderMonitoringSection(fixedRuangId = null) {
     terkunci: activeRows.filter(r => r.status_ujian === 'Terkunci').length,
     selesai: activeRows.filter(r => r.status_ujian === 'Selesai').length
   };
-  const cleanableCount = stats.selesai + staleRows.length;
+  const cleanableCount = activeJadwalRows.filter(r => r.status_ujian === 'Selesai').length + staleRows.length;
   const rows = STATE.showFinishedMonitoring
     ? activeRows
     : activeRows.filter(r => r.status_ujian !== 'Selesai');
@@ -6328,7 +6448,7 @@ function renderMonitoringSection(fixedRuangId = null) {
               ${rows.length === 0 ? `
                 <tr><td colspan="7" class="p-6 text-center text-slate-400">
                   ${stats.selesai > 0 && !STATE.showFinishedMonitoring
-                    ? `Seluruh peserta aktif telah selesai ujian. Klik <strong>Lihat Selesai (${stats.selesai})</strong> untuk meninjau atau <strong>Bersihkan Riwayat</strong> untuk mengosongkan daftar.`
+                    ? `Seluruh peserta aktif telah selesai ujian. Klik <strong>Lihat Selesai (${stats.selesai})</strong> untuk meninjau atau melakukan <strong>Reset Sesi</strong>.`
                     : `Belum ada peserta aktif terjadwal pada cakupan sekolah/ruang ini.`}
                 </td></tr>
               ` : rows.map(j => {
@@ -7357,6 +7477,9 @@ function renderAdminContent() {
                   const s = STATE.siswaList.find(x => x.id === h.siswa_id) || {};
                   const sek = getSekolahById(h.sekolah_id || s.sekolah_id);
                   const m = STATE.mapelList.find(x => x.id === h.mapel_id) || {};
+                  const relatedJadwal = (STATE.jadwalList || []).find(
+                    j => String(j.siswa_id) === String(h.siswa_id) && String(j.mapel_id) === String(h.mapel_id)
+                  );
                   return `
                     <tr>
                       <td class="p-3 font-bold text-[10px]">${esc(sek.nama_sekolah)}</td>
@@ -7365,8 +7488,9 @@ function renderAdminContent() {
                       <td class="p-3 font-mono">${h.jumlah_benar} / ${h.jumlah_parsial} / ${h.jumlah_salah} / ${h.jumlah_kosong}</td>
                       <td class="p-3 font-extrabold text-sm text-blue-700">${h.skor_akhir}</td>
                       <td class="p-3"><span class="px-2 py-0.5 rounded font-bold ${h.status==='Selesai'?'bg-emerald-100 text-emerald-800':'bg-amber-100 text-amber-800'}">${esc(h.status)}</span></td>
-                      <td class="p-3 no-print">
-                        <button onclick="CBT.openKoreksi('${h.id}', '${h.mapel_id}')" class="px-2.5 py-1 rounded-lg bg-blue-100 text-blue-800 font-bold">Koreksi / Rincian</button>
+                      <td class="p-3 no-print whitespace-nowrap space-x-1">
+                        <button onclick="CBT.openKoreksi('${h.id}', '${h.mapel_id}')" class="px-2.5 py-1 rounded-lg bg-blue-100 hover:bg-blue-200 text-blue-800 font-bold">Koreksi / Rincian</button>
+                        <button type="button" onclick="CBT.resetSesi('${relatedJadwal?.id || ''}', '${h.siswa_id}', '${h.mapel_id}')" class="px-2.5 py-1 rounded-lg bg-red-600 hover:bg-red-700 text-white font-bold">Reset Sesi</button>
                       </td>
                     </tr>
                   `;
