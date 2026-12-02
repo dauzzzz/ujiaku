@@ -777,6 +777,7 @@ const MOCK_DB = IS_PREVIEW ? {
       app_badge: "PUSDATIN • ANBK",
       app_subtitle: "Sistem Asesmen Berbasis Komputer",
       token_aktif: "SAS2026",
+      token_enabled: true,
       tanggal_ujian: "2026-11-25",
       anticheat_enabled: true,
       anticheat_max_pelanggaran: 3
@@ -792,6 +793,7 @@ const MOCK_DB = IS_PREVIEW ? {
       app_badge: "PUSDATIN • ANBK",
       app_subtitle: "Sistem Asesmen Berbasis Komputer",
       token_aktif: "SKMJ26",
+      token_enabled: true,
       tanggal_ujian: "2026-11-25",
       anticheat_enabled: true,
       anticheat_max_pelanggaran: 3
@@ -1318,11 +1320,83 @@ function getSekolahById(id) {
     app_badge: 'PUSDATIN • ANBK',
     app_subtitle: 'Sistem Asesmen Berbasis Komputer',
     token_aktif: '',
+    token_enabled: true,
     tanggal_ujian: getWIBNow().toISOString().slice(0, 10),
     anticheat_enabled: true,
     anticheat_max_pelanggaran: 3,
     ...found
   };
+}
+
+function isTokenRequiredGlobal() {
+  const list = STATE.sekolahList || [];
+  if (list.length > 0) {
+    return list.every(sk => sk.token_enabled !== false);
+  }
+  try {
+    const saved = localStorage.getItem('cbt_global_token_enabled');
+    if (saved === 'false') return false;
+    if (saved === 'true') return true;
+  } catch (_) {}
+  return true;
+}
+
+async function saveGlobalTokenEnabled(enabled) {
+  if (STATE.role !== 'admin') {
+    return notify("Pengaturan Token Ujian ON/OFF hanya dapat diubah oleh akun Administrator.", "error");
+  }
+  const cleanEnabled = Boolean(enabled);
+  const targets = [...(STATE.sekolahList || [])];
+
+  targets.forEach(sk => {
+    sk.token_enabled = cleanEnabled;
+  });
+  if (STATE.sekolah) STATE.sekolah.token_enabled = cleanEnabled;
+  try {
+    localStorage.setItem('cbt_global_token_enabled', String(cleanEnabled));
+  } catch (_) {}
+
+  render();
+
+  let schemaMissing = false;
+  try {
+    if (IS_PREVIEW) {
+      (MOCK_DB.pengaturan_sekolah || []).forEach(sk => {
+        sk.token_enabled = cleanEnabled;
+      });
+    } else if (sb && targets.length > 0) {
+      const allIds = targets.map(sk => sk.id).filter(Boolean);
+      for (const batchIds of chunkArray(allIds, CHUNK_SIZE)) {
+        const { error } = await sb.from('pengaturan_sekolah')
+          .update({ token_enabled: cleanEnabled })
+          .in('id', batchIds);
+        if (error) {
+          const msg = String(error.message || '');
+          if (msg.includes('token_enabled') || msg.includes('schema cache')) {
+            schemaMissing = true;
+            break;
+          }
+          throw error;
+        }
+      }
+    }
+
+    if (schemaMissing) {
+      notify(
+        `Mode Token Ujian ${cleanEnabled ? 'ON (Wajib Token)' : 'OFF (Bebas Token)'} tersimpan lokal. Jalankan Skrip Update SQL Supabase agar sinkron ke seluruh lembaga & perangkat.`,
+        "info"
+      );
+    } else {
+      notify(
+        cleanEnabled
+          ? "Token Ujian DIAKTIFKAN (ON) untuk seluruh lembaga. Siswa wajib memasukkan token saat login."
+          : "Token Ujian DINONAKTIFKAN (OFF) untuk seluruh lembaga. Siswa cukup login dengan Username & Password.",
+        "success"
+      );
+    }
+  } catch (err) {
+    notify("Gagal menyimpan pengaturan Token Ujian: " + err.message, "error");
+  }
 }
 
 function getAntiCheatConfig(schoolId = null) {
@@ -1829,12 +1903,23 @@ async function dbDelete(table, ids, enforceSchoolId = null) {
 async function loadInitialData() {
   try {
     const sekolahArr = await dbSelect('pengaturan_sekolah', 'nama_sekolah', null, '*');
+    let localTokenEnabled = null;
+    try {
+      const rawTok = localStorage.getItem('cbt_global_token_enabled');
+      if (rawTok === 'true') localTokenEnabled = true;
+      else if (rawTok === 'false') localTokenEnabled = false;
+    } catch (_) {}
+
+    let hasDbTokenEnabledCol = false;
     STATE.sekolahList = sekolahArr.map(sk => {
       let localAc = null;
       try {
         const rawAc = localStorage.getItem(`cbt_anticheat_cfg_${sk.id}`);
         if (rawAc) localAc = JSON.parse(rawAc);
       } catch (_) {}
+      if (sk.token_enabled !== undefined && sk.token_enabled !== null) {
+        hasDbTokenEnabledCol = true;
+      }
       return {
         npsn: '-',
         kecamatan: '',
@@ -1846,6 +1931,9 @@ async function loadInitialData() {
         token_aktif: '',
         tanggal_ujian: getWIBNow().toISOString().slice(0, 10),
         ...sk,
+        token_enabled: (sk.token_enabled !== undefined && sk.token_enabled !== null)
+          ? Boolean(sk.token_enabled)
+          : (localTokenEnabled !== null ? localTokenEnabled : true),
         anticheat_enabled: (sk.anticheat_enabled !== undefined && sk.anticheat_enabled !== null)
           ? Boolean(sk.anticheat_enabled)
           : (localAc && typeof localAc.enabled === 'boolean' ? localAc.enabled : true),
@@ -1854,6 +1942,10 @@ async function loadInitialData() {
           : (localAc && Number(localAc.max) >= 1 ? Math.floor(Number(localAc.max)) : 3)
       };
     });
+    if (hasDbTokenEnabledCol && STATE.sekolahList.length > 0) {
+      const resolvedGlobalToken = STATE.sekolahList.every(sk => sk.token_enabled !== false);
+      try { localStorage.setItem('cbt_global_token_enabled', String(resolvedGlobalToken)); } catch (_) {}
+    }
     const dbPortalLogo = STATE.sekolahList.find(sk => String(sk.portal_logo_url || '').trim())?.portal_logo_url;
     if (dbPortalLogo) {
       try { localStorage.setItem('cbt_portal_login_logo', String(dbPortalLogo).trim()); } catch (_) {}
@@ -2794,12 +2886,18 @@ async function handleLogin(e) {
       }
 
       if (tab === 'siswa') {
-        const username = fd.get('username').trim();
-        const password = fd.get('password').trim();
-        const token = fd.get('token').trim().toUpperCase();
-        if (!username || !password || !token) {
+        const username = String(fd.get('username') || '').trim();
+        const password = String(fd.get('password') || '').trim();
+        const token = String(fd.get('token') || '').trim().toUpperCase();
+        const tokenWajib = isTokenRequiredGlobal();
+        if (!username || !password || (tokenWajib && !token)) {
           exitExamFullscreen();
-          return notify("Lengkapi NISN/Username, Password, dan Token Sekolah!", "error");
+          return notify(
+            tokenWajib
+              ? "Lengkapi NISN/Username, Password, dan Token Sekolah!"
+              : "Lengkapi NISN/Username dan Password Peserta!",
+            "error"
+          );
         }
 
         let siswa = null;
@@ -2817,35 +2915,11 @@ async function handleLogin(e) {
           return notify("NISN/Username atau Password Peserta tidak sesuai!", "error");
         }
 
-        const sek = getSekolahById(siswa.sekolah_id);
-        if (!sek || String(sek.token_aktif || '').trim().toUpperCase() !== token) {
-          exitExamFullscreen();
-          return notify("Token Ujian Sekolah tidak sesuai atau sudah diperbarui!", "error");
-        }
-
-        // Muat data siswa terlebih dahulu agar tidak menulis token yatim jika jaringan sempat putus saat login
-        await loadStudentScopedData(siswa);
-
-        const localDeviceId = getOrCreateDeviceId();
-        const remoteToken = String(siswa.active_session_token || '').trim();
-        if (remoteToken && remoteToken !== localDeviceId) {
-          const hasInProgressExam = (STATE.jadwalList || []).some(j =>
-            j.status_ujian === 'Sedang Mengerjakan' && isJadwalLiveActiveMapel(j)
-          );
-          const lastBeatMs = siswa.last_login_at ? Date.parse(siswa.last_login_at) : NaN;
-          const nowMs = getSyncedNowMs();
-          const ageMs = Number.isFinite(lastBeatMs) ? (nowMs - lastBeatMs) : Infinity;
-          // Perangkat yang benar-benar aktif memperbarui last_login_at tiap ~32 detik.
-          // Token sisa dari sesi lalu / browser tertutup / jaringan putus otomatis dianggap kedaluwarsa.
-          const activeWindowMs = hasInProgressExam ? 90000 : 45000;
-          const isOtherDeviceTrulyActive = Number.isFinite(lastBeatMs) && ageMs >= -60000 && ageMs <= activeWindowMs;
-
-          if (isOtherDeviceTrulyActive) {
+        if (tokenWajib) {
+          const sek = getSekolahById(siswa.sekolah_id);
+          if (!sek || String(sek.token_aktif || '').trim().toUpperCase() !== token) {
             exitExamFullscreen();
-            return showInfoModal(
-              "Akun Sedang Aktif di Perangkat Lain",
-              "Akun peserta ini terdeteksi masih aktif pada perangkat lain. Minta Proktor mengklik tombol 'Reset Login' jika Anda berpindah perangkat."
-            );
+            return notify("Token Ujian Sekolah tidak sesuai atau sudah diperbarui!", "error");
           }
         }
 
@@ -5416,6 +5490,7 @@ function renderHeaderPusdatin(subtitle, rightHtml = '') {
 function renderLoginScreen() {
   const initLogo = getPortalLoginLogo();
   const portalName = getPortalLoginName();
+  const tokenWajib = isTokenRequiredGlobal();
   const tab = STATE.loginTab === 'pengelola' || STATE.loginTab === 'admin' || STATE.loginTab === 'proktor'
     ? 'pengelola'
     : 'siswa';
@@ -5477,7 +5552,9 @@ function renderLoginScreen() {
               </h2>
               <p class="text-xs text-slate-500 mt-1.5 leading-relaxed">
                 ${isSiswa
-                  ? 'Masuk menggunakan NISN / Username, Password, dan Token Ujian Sekolah Anda.'
+                  ? (tokenWajib
+                      ? 'Masuk menggunakan NISN / Username, Password, dan Token Ujian Sekolah Anda.'
+                      : 'Masuk menggunakan NISN / Username dan Password Anda (Mode Bebas Token Aktif).')
                   : 'Masuk menggunakan Email Administrator atau Username Proktor / Penelaah Bank Soal.'}
               </p>
             </div>
@@ -5500,11 +5577,13 @@ function renderLoginScreen() {
                     </button>
                   </div>
                 </div>
-                <div>
-                  <label class="block text-xs font-semibold text-slate-700 mb-1.5">Token Ujian Sekolah</label>
-                  <input name="token" required placeholder="Masukkan Token Sekolah"
-                    class="w-full px-4 py-3 rounded-xl border border-slate-200 bg-slate-50/70 text-sm font-bold text-slate-900 uppercase tracking-widest placeholder:font-normal placeholder:tracking-normal placeholder:text-slate-400 focus:bg-white focus:border-[#0A66FF] focus:ring-2 focus:ring-blue-500/20 outline-none transition" />
-                </div>
+                ${tokenWajib ? `
+                  <div>
+                    <label class="block text-xs font-semibold text-slate-700 mb-1.5">Token Ujian Sekolah</label>
+                    <input name="token" required placeholder="Masukkan Token Sekolah"
+                      class="w-full px-4 py-3 rounded-xl border border-slate-200 bg-slate-50/70 text-sm font-bold text-slate-900 uppercase tracking-widest placeholder:font-normal placeholder:tracking-normal placeholder:text-slate-400 focus:bg-white focus:border-[#0A66FF] focus:ring-2 focus:ring-blue-500/20 outline-none transition" />
+                  </div>
+                ` : ''}
               ` : `
                 <div>
                   <label class="block text-xs font-semibold text-slate-700 mb-1.5">Email Admin / Username Proktor</label>
@@ -5605,7 +5684,9 @@ function renderSiswaPortal() {
                 </div>
                 <div class="flex justify-between py-2">
                   <span class="text-slate-500">Token Aktif</span>
-                  <span class="px-2.5 py-0.5 rounded-lg bg-emerald-100 text-emerald-800 font-extrabold">${esc(sek.token_aktif)}</span>
+                  ${isTokenRequiredGlobal()
+                    ? `<span class="px-2.5 py-0.5 rounded-lg bg-emerald-100 text-emerald-800 font-extrabold">${esc(sek.token_aktif)}</span>`
+                    : `<span class="px-2.5 py-0.5 rounded-lg bg-slate-100 text-slate-600 font-extrabold">Bebas Token (OFF)</span>`}
                 </div>
               </div>
 
@@ -6043,9 +6124,12 @@ function renderProktorPortal() {
 
       <aside class="desktop-sidebar no-print glass-panel border-r border-slate-200 flex-col justify-between p-4">
         <div class="space-y-1.5">
-          <div class="p-3 rounded-2xl bg-blue-50/80 border border-blue-100 mb-3">
-            <div class="text-[10px] font-extrabold text-blue-700 uppercase">Token Sekolah Anda</div>
-            <div class="text-lg font-extrabold text-blue-950 tracking-widest mt-0.5">${esc(sek.token_aktif || '-')}</div>
+          <div class="p-3 rounded-2xl ${isTokenRequiredGlobal() ? 'bg-blue-50/80 border-blue-100' : 'bg-slate-50 border-slate-200'} border mb-3">
+            <div class="text-[10px] font-extrabold ${isTokenRequiredGlobal() ? 'text-blue-700' : 'text-slate-500'} uppercase">Token Sekolah Anda</div>
+            ${isTokenRequiredGlobal()
+              ? `<div class="text-lg font-extrabold text-blue-950 tracking-widest mt-0.5">${esc(sek.token_aktif || '-')}</div>`
+              : `<div class="text-xs font-extrabold text-slate-700 mt-1">NONAKTIF (Bebas Token)</div>
+                 <div class="text-[10px] text-slate-500 mt-0.5">Kode tersimpan: ${esc(sek.token_aktif || '-')}</div>`}
           </div>
           <button onclick="CBT.setProktorTab('monitoring')"
             class="w-full px-3.5 py-2.5 rounded-xl text-left text-xs font-extrabold transition ${STATE.proktorTab==='monitoring' ? 'bg-blue-700 text-white shadow' : 'text-slate-600 hover:bg-slate-100'}">
@@ -6306,8 +6390,12 @@ function renderAdminPortal() {
           `).join('')}
         </select>
         ${STATE.activeSekolahId !== 'ALL' && activeSek?.token_aktif ? `
-          <span class="px-2.5 py-1 rounded-lg bg-amber-400 text-slate-950 text-xs font-extrabold hidden md:inline">TOKEN: ${esc(activeSek.token_aktif)}</span>
-        ` : ''}
+          ${isTokenRequiredGlobal()
+            ? `<span class="px-2.5 py-1 rounded-lg bg-amber-400 text-slate-950 text-xs font-extrabold hidden md:inline">TOKEN: ${esc(activeSek.token_aktif)}</span>`
+            : `<span class="px-2.5 py-1 rounded-lg bg-slate-200 text-slate-700 text-xs font-extrabold hidden md:inline">TOKEN: NONAKTIF</span>`}
+        ` : (!isTokenRequiredGlobal() ? `
+          <span class="px-2.5 py-1 rounded-lg bg-slate-200 text-slate-700 text-xs font-extrabold hidden md:inline">TOKEN: NONAKTIF</span>
+        ` : '')}
         <button onclick="CBT.logout()" class="px-3 py-1.5 rounded-xl bg-red-600 hover:bg-red-700 text-xs font-bold shadow">Logout</button>
       `)}
 
@@ -6377,14 +6465,32 @@ function renderAdminContent() {
     const selectedSek = (STATE.activeSekolahId && STATE.activeSekolahId !== 'ALL')
       ? getSekolahById(STATE.activeSekolahId)
       : (STATE.sekolahList[0] || null);
+    const tokenWajib = isTokenRequiredGlobal();
     return `
       <div class="space-y-4">
         <div class="glass-panel rounded-2xl p-5 shadow-sm">
-          <h2 class="text-base font-extrabold text-slate-900 mb-3">Kontrol Token Ujian per Sekolah (NPSN)</h2>
+          <div class="flex flex-wrap items-center justify-between gap-2 mb-3">
+            <div>
+              <h2 class="text-base font-extrabold text-slate-900">Kontrol Token Ujian per Sekolah (NPSN)</h2>
+              <p class="text-[11px] text-slate-500 mt-0.5">
+                ${tokenWajib
+                  ? 'Aktif — Siswa di seluruh lembaga wajib memasukkan token sekolah saat login.'
+                  : 'Nonaktif (Mode Bebas Token) — Siswa di seluruh lembaga cukup login dengan Username & Password.'}
+              </p>
+            </div>
+            <button type="button" role="switch" aria-checked="${tokenWajib}" onclick="CBT.toggleGlobalToken()"
+              title="${tokenWajib ? 'Klik untuk menonaktifkan kewajiban token bagi seluruh lembaga' : 'Klik untuk mengaktifkan kewajiban token bagi seluruh lembaga'}"
+              class="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-full text-xs font-extrabold transition shrink-0 cursor-pointer border ${tokenWajib
+                ? 'bg-emerald-600 hover:bg-emerald-700 text-white border-emerald-700 shadow-xs'
+                : 'bg-slate-200 hover:bg-slate-300 text-slate-700 border-slate-300'}">
+              <span class="w-2.5 h-2.5 rounded-full ${tokenWajib ? 'bg-white' : 'bg-slate-500'}"></span>
+              <span>Token Ujian: ${tokenWajib ? 'ON' : 'OFF'}</span>
+            </button>
+          </div>
           ${STATE.sekolahList.length === 0 ? `
             <p class="text-xs text-slate-500">Belum ada sekolah terdaftar. Silakan tambahkan sekolah melalui menu <strong>Master Sekolah (NPSN)</strong>.</p>
           ` : `
-            <div class="grid grid-cols-1 md:grid-cols-2 gap-3">
+            <div class="grid grid-cols-1 md:grid-cols-2 gap-3 transition ${tokenWajib ? '' : 'opacity-60'}">
               ${STATE.sekolahList.map(sk => `
                 <form onsubmit="CBT.updateToken(event)" class="p-3.5 rounded-2xl border border-slate-200 bg-white flex items-center justify-between gap-2">
                   <input type="hidden" name="sekolah_id" value="${sk.id}" />
@@ -6970,8 +7076,8 @@ function renderAdminContent() {
                           ${esc(cakupanLabel)}
                         </span>
                       </div>
-                      <span class="px-2.5 py-0.5 rounded-lg bg-blue-50 border border-blue-200 text-blue-800 font-mono text-[11px] font-extrabold">
-                        TOKEN: ${esc(tokenLabel)}
+                      <span class="px-2.5 py-0.5 rounded-lg ${isTokenRequiredGlobal() ? 'bg-blue-50 border border-blue-200 text-blue-800' : 'bg-slate-100 border border-slate-200 text-slate-500'} font-mono text-[11px] font-extrabold">
+                        ${isTokenRequiredGlobal() ? `TOKEN: ${esc(tokenLabel)}` : 'BEBAS TOKEN (OFF)'}
                       </span>
                     </div>
 
@@ -7879,6 +7985,7 @@ CREATE TABLE IF NOT EXISTS public.pengaturan_sekolah (
     app_badge TEXT DEFAULT 'PUSDATIN • ANBK',
     app_subtitle TEXT DEFAULT 'Sistem Asesmen Berbasis Komputer',
     token_aktif TEXT NOT NULL DEFAULT 'SAS2026',
+    token_enabled BOOLEAN NOT NULL DEFAULT true,
     tanggal_ujian TEXT DEFAULT '2026-11-25',
     anticheat_enabled BOOLEAN NOT NULL DEFAULT true,
     anticheat_max_pelanggaran INTEGER NOT NULL DEFAULT 3,
@@ -7888,6 +7995,7 @@ CREATE TABLE IF NOT EXISTS public.pengaturan_sekolah (
 
 ALTER TABLE public.pengaturan_sekolah ADD COLUMN IF NOT EXISTS portal_logo_url TEXT DEFAULT '';
 ALTER TABLE public.pengaturan_sekolah ADD COLUMN IF NOT EXISTS portal_name TEXT DEFAULT 'UJIAKU';
+ALTER TABLE public.pengaturan_sekolah ADD COLUMN IF NOT EXISTS token_enabled BOOLEAN NOT NULL DEFAULT true;
 ALTER TABLE public.pengaturan_sekolah ADD COLUMN IF NOT EXISTS anticheat_enabled BOOLEAN NOT NULL DEFAULT true;
 ALTER TABLE public.pengaturan_sekolah ADD COLUMN IF NOT EXISTS anticheat_max_pelanggaran INTEGER NOT NULL DEFAULT 3;
 
@@ -8622,6 +8730,10 @@ window.CBT = {
   toggleMoreMenu: (val) => { STATE.mobileMoreMenuOpen = (val !== undefined) ? val : !STATE.mobileMoreMenuOpen; render(); },
   setActiveSekolah: (id) => { STATE.activeSekolahId = id; STATE.sekolah = getSekolahById(id); render(); },
   updateToken: updateTokenSekolah,
+  toggleGlobalToken: () => {
+    if (STATE.role !== 'admin') return notify("Pengaturan Token Ujian ON/OFF hanya dapat diubah oleh akun Administrator.", "error");
+    saveGlobalTokenEnabled(!isTokenRequiredGlobal());
+  },
   savePortalLoginLogo,
   resetPortalLoginLogo,
   addSekolah: addSekolahBaru,
