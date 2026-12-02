@@ -2923,6 +2923,24 @@ async function handleLogin(e) {
           }
         }
 
+        const localDeviceId = getOrCreateDeviceId();
+        await loadStudentScopedData(siswa);
+
+        const existingToken = String(siswa.active_session_token || '').trim();
+        const lastLoginMs = siswa.last_login_at ? Date.parse(siswa.last_login_at) : 0;
+        const hasActiveExamInProgress = (STATE.jadwalList || []).some(j => j.status_ujian === 'Sedang Mengerjakan');
+        const heartbeatWindowMs = hasActiveExamInProgress ? 90000 : 45000;
+        const isRecentHeartbeat = Number.isFinite(lastLoginMs) && lastLoginMs > 0 && (getSyncedNowMs() - lastLoginMs) < heartbeatWindowMs;
+
+        if (existingToken && existingToken !== localDeviceId && isRecentHeartbeat) {
+          exitExamFullscreen();
+          showInfoModal(
+            "Akun Sedang Aktif di Perangkat Lain",
+            "Akun peserta ini terdeteksi masih login pada perangkat lain. Minta Proktor mengklik tombol 'Reset Login' jika Anda berpindah perangkat."
+          );
+          return;
+        }
+
         await setStudentActiveSession(siswa.id, localDeviceId, siswa.sekolah_id);
         STATE.role = 'siswa';
         STATE.user = {
