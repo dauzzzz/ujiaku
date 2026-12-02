@@ -994,7 +994,10 @@ function chunkArray(items, size = CHUNK_SIZE) {
 
 function sleepMs(ms) { return new Promise(resolve => setTimeout(resolve, ms)); }
 
+let CACHED_DEVICE_ID = null;
+
 function getOrCreateDeviceId() {
+  if (CACHED_DEVICE_ID) return CACHED_DEVICE_ID;
   const key = 'cbt_device_id';
   try {
     let id = localStorage.getItem(key);
@@ -1002,23 +1005,36 @@ function getOrCreateDeviceId() {
       id = `dev_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 10)}`;
       localStorage.setItem(key, id);
     }
+    CACHED_DEVICE_ID = id;
     return id;
   } catch (_) {
-    return `dev_mem_${Date.now().toString(36)}`;
+    try {
+      let sid = sessionStorage.getItem(key);
+      if (!sid) {
+        sid = `dev_ses_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 10)}`;
+        sessionStorage.setItem(key, sid);
+      }
+      CACHED_DEVICE_ID = sid;
+      return sid;
+    } catch (__) {
+      CACHED_DEVICE_ID = `dev_mem_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 10)}`;
+      return CACHED_DEVICE_ID;
+    }
   }
 }
 
 async function setStudentActiveSession(siswaId, sessionToken, enforceSchoolId = null) {
   if (!siswaId) return;
+  const nowIso = sessionToken ? new Date(getSyncedNowMs()).toISOString() : null;
   const payload = {
     active_session_token: sessionToken,
-    ...(sessionToken ? { last_login_at: new Date().toISOString() } : {})
+    last_login_at: nowIso
   };
   if (IS_PREVIEW) {
     const idx = (MOCK_DB.siswa || []).findIndex(s => String(s.id) === String(siswaId));
     if (idx >= 0) {
       MOCK_DB.siswa[idx].active_session_token = sessionToken;
-      if (sessionToken) MOCK_DB.siswa[idx].last_login_at = payload.last_login_at;
+      MOCK_DB.siswa[idx].last_login_at = nowIso;
     }
   } else if (sb) {
     let q = sb.from('siswa').update(payload).eq('id', siswaId);
@@ -1034,10 +1050,32 @@ async function setStudentActiveSession(siswaId, sessionToken, enforceSchoolId = 
     }
   }
   const sIdx = STATE.siswaList.findIndex(s => String(s.id) === String(siswaId));
-  if (sIdx >= 0) STATE.siswaList[sIdx].active_session_token = sessionToken;
+  if (sIdx >= 0) {
+    STATE.siswaList[sIdx].active_session_token = sessionToken;
+    STATE.siswaList[sIdx].last_login_at = nowIso;
+  }
   if (STATE.user && String(STATE.user.id) === String(siswaId)) {
     STATE.user.active_session_token = sessionToken;
+    STATE.user.last_login_at = nowIso;
   }
+}
+
+async function touchStudentSessionHeartbeat(siswaId, enforceSchoolId = null) {
+  if (!siswaId) return;
+  const nowIso = new Date(getSyncedNowMs()).toISOString();
+  try {
+    if (IS_PREVIEW) {
+      const idx = (MOCK_DB.siswa || []).findIndex(s => String(s.id) === String(siswaId));
+      if (idx >= 0) MOCK_DB.siswa[idx].last_login_at = nowIso;
+    } else if (sb) {
+      let q = sb.from('siswa').update({ last_login_at: nowIso }).eq('id', siswaId);
+      if (enforceSchoolId) q = q.eq('sekolah_id', enforceSchoolId);
+      await q;
+    }
+    if (STATE.user && String(STATE.user.id) === String(siswaId)) {
+      STATE.user.last_login_at = nowIso;
+    }
+  } catch (_) {}
 }
 
 function renderToastOnly() {
@@ -2282,11 +2320,16 @@ function setupTargetedRealtime() {
     }
 
     // Pengecekan ultra-ringan khusus 1 kolom (active_session_token, ~0.4 KB) tiap 8 detik
-    // agar perangkat lama langsung keluar otomatis begitu Proktor Reset Login atau siswa pindah perangkat
+    // + heartbeat last_login_at tiap ~32 detik (Ingress-only, 0 Egress) agar sesi aktif selalu akurat
+    let guardTick = 0;
     STATE.sessionGuardInterval = setInterval(async () => {
       if (STATE.role !== 'siswa' || !STATE.user) return;
       if (STATE.siswaStep !== 'konfirmasi' && STATE.siswaStep !== 'ujian') return;
-      await checkStudentSessionGuard();
+      const sessionValid = await checkStudentSessionGuard();
+      guardTick++;
+      if (sessionValid && guardTick % 4 === 0) {
+        await touchStudentSessionHeartbeat(STATE.user.id, STATE.user.sekolah_id);
+      }
     }, 8000);
 
     let examPollTick = 0;
@@ -2755,6 +2798,7 @@ async function handleLogin(e) {
         const password = fd.get('password').trim();
         const token = fd.get('token').trim().toUpperCase();
         if (!username || !password || !token) {
+          exitExamFullscreen();
           return notify("Lengkapi NISN/Username, Password, dan Token Sekolah!", "error");
         }
 
@@ -2769,33 +2813,57 @@ async function handleLogin(e) {
         }
 
         if (!siswa) {
+          exitExamFullscreen();
           return notify("NISN/Username atau Password Peserta tidak sesuai!", "error");
         }
 
         const sek = getSekolahById(siswa.sekolah_id);
         if (!sek || String(sek.token_aktif || '').trim().toUpperCase() !== token) {
+          exitExamFullscreen();
           return notify("Token Ujian Sekolah tidak sesuai atau sudah diperbarui!", "error");
         }
 
+        // Muat data siswa terlebih dahulu agar tidak menulis token yatim jika jaringan sempat putus saat login
+        await loadStudentScopedData(siswa);
+
         const localDeviceId = getOrCreateDeviceId();
-        if (siswa.active_session_token && String(siswa.active_session_token).trim() !== localDeviceId) {
-          return showInfoModal(
-            "Akun Sedang Aktif di Perangkat Lain",
-            "Akun peserta ini terdeteksi masih login pada perangkat lain. Minta Proktor mengklik tombol 'Reset Login' jika Anda berpindah perangkat."
+        const remoteToken = String(siswa.active_session_token || '').trim();
+        if (remoteToken && remoteToken !== localDeviceId) {
+          const hasInProgressExam = (STATE.jadwalList || []).some(j =>
+            j.status_ujian === 'Sedang Mengerjakan' && isJadwalLiveActiveMapel(j)
           );
+          const lastBeatMs = siswa.last_login_at ? Date.parse(siswa.last_login_at) : NaN;
+          const nowMs = getSyncedNowMs();
+          const ageMs = Number.isFinite(lastBeatMs) ? (nowMs - lastBeatMs) : Infinity;
+          // Perangkat yang benar-benar aktif memperbarui last_login_at tiap ~32 detik.
+          // Token sisa dari sesi lalu / browser tertutup / jaringan putus otomatis dianggap kedaluwarsa.
+          const activeWindowMs = hasInProgressExam ? 90000 : 45000;
+          const isOtherDeviceTrulyActive = Number.isFinite(lastBeatMs) && ageMs >= -60000 && ageMs <= activeWindowMs;
+
+          if (isOtherDeviceTrulyActive) {
+            exitExamFullscreen();
+            return showInfoModal(
+              "Akun Sedang Aktif di Perangkat Lain",
+              "Akun peserta ini terdeteksi masih aktif pada perangkat lain. Minta Proktor mengklik tombol 'Reset Login' jika Anda berpindah perangkat."
+            );
+          }
         }
 
         await setStudentActiveSession(siswa.id, localDeviceId, siswa.sekolah_id);
         STATE.role = 'siswa';
-        STATE.user = { ...siswa, active_session_token: localDeviceId };
+        STATE.user = {
+          ...siswa,
+          active_session_token: localDeviceId,
+          last_login_at: new Date(getSyncedNowMs()).toISOString()
+        };
         STATE.activeSekolahId = siswa.sekolah_id;
         STATE.siswaStep = 'konfirmasi';
-        await loadStudentScopedData(STATE.user);
         setupTargetedRealtime();
         render();
         return;
       }
     } catch (err) {
+      if (tab === 'siswa') exitExamFullscreen();
       console.error(err);
       notify("Gagal login: " + err.message, "error");
     }
@@ -3213,6 +3281,7 @@ async function startStudentExam(mapelId) {
 
       stopKonfirmasiScheduleWatcher();
       saveStudentDraftToLocal(endMs);
+      touchStudentSessionHeartbeat(STATE.user.id, STATE.user.sekolah_id);
       startExamTimer();
       enterExamFullscreen();
       render();
@@ -3422,6 +3491,9 @@ async function executeSubmitExam(isAuto = false, autoReason = '') {
         await dbUpdate('jadwal_peserta', jadwal.id, { status_ujian: 'Selesai' }, STATE.user.sekolah_id);
         jadwal.status_ujian = 'Selesai';
       }
+
+      // Bersihkan token sesi aktif begitu ujian selesai agar tidak menyangkut saat sesi/hari berikutnya
+      await setStudentActiveSession(STATE.user.id, null, STATE.user.sekolah_id).catch(() => {});
 
       try { localStorage.removeItem(getDraftStorageKey(STATE.user.id, mapel.id)); } catch (_) {}
       STATE.lastResult = calc;
@@ -8470,6 +8542,9 @@ window.CBT = {
   backToKonfirmasi: async () => {
     STATE.activeExamMapel = null;
     STATE.siswaStep = 'konfirmasi';
+    if (STATE.user?.id && !STATE.user.active_session_token) {
+      await setStudentActiveSession(STATE.user.id, getOrCreateDeviceId(), STATE.user.sekolah_id).catch(() => {});
+    }
     await refreshStudentKonfirmasiData(true);
   },
   startExam: startStudentExam,
