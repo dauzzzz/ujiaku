@@ -2692,6 +2692,13 @@ function evaluateSingleQuestion(soal, ans, manualUraianScore = null) {
     };
   }
 
+  if (jenis === 'ISIAN' && manualUraianScore !== null && manualUraianScore !== undefined && manualUraianScore !== '') {
+    const parsedSc = Number(manualUraianScore);
+    const sc = Number.isFinite(parsedSc) ? Math.min(bobot, Math.max(0, parsedSc)) : 0;
+    const status = sc >= bobot ? 'benar' : (sc > 0 ? 'parsial' : (isEmpty ? 'kosong' : 'salah'));
+    return { skor: Number(sc.toFixed(2)), bobot, status, jawaban: ans ?? '' };
+  }
+
   if (isEmpty) {
     return { skor: 0, bobot, status: 'kosong', jawaban: ans ?? '' };
   }
@@ -4510,7 +4517,8 @@ async function saveKoreksiUraian(e, hasilId) {
   STATE.soalList.forEach(q => {
     const det = existing[q.id] || {};
     answersMap[q.id] = det.jawaban;
-    if (q.jenis_soal === 'URAIAN') {
+    const jenis = String(q.jenis_soal || '').trim().toUpperCase();
+    if (jenis === 'URAIAN' || jenis === 'ISIAN') {
       const val = fd.get(`skor_${q.id}`);
       if (val !== null && val !== '') {
         existing[q.id] = { ...det, skor_manual: Number(val) };
@@ -7435,7 +7443,7 @@ function renderAdminContent() {
       <div class="space-y-4">
         <div class="glass-panel rounded-2xl p-5 shadow-sm">
           <div class="flex flex-wrap items-center justify-between gap-2 mb-4">
-            <h2 class="text-base font-extrabold text-slate-900">Rekap Nilai & Koreksi Soal Uraian</h2>
+            <h2 class="text-base font-extrabold text-slate-900">Rekap Nilai &amp; Koreksi Soal Isian / Uraian</h2>
             <div class="flex flex-wrap gap-2">
               <select onchange="CBT.selectMapelHasil(this.value)" class="px-2.5 py-1.5 rounded-xl border text-xs bg-white font-bold">
                 <option value="Semua">Semua Paket Ujian</option>
@@ -7526,29 +7534,57 @@ function renderAdminContent() {
           <div class="fixed inset-0 bg-slate-900/60 z-50 flex items-center justify-center p-4 overflow-y-auto">
             <div class="bg-white rounded-3xl max-w-3xl w-full p-6 shadow-2xl max-h-[90vh] overflow-y-auto">
               <div class="flex justify-between items-center pb-3 border-b mb-4">
-                <h3 class="font-extrabold text-slate-900">Rincian Jawaban & Koreksi Esai</h3>
+                <h3 class="font-extrabold text-slate-900">Rincian Jawaban &amp; Koreksi Isian / Esai</h3>
                 <button onclick="CBT.closeKoreksi()" class="font-bold text-slate-500 px-2">✕</button>
               </div>
               <form onsubmit="CBT.saveKoreksi(event, '${koreksiTarget.id}')" class="space-y-3 text-xs">
                 ${STATE.soalList.map(q => {
                   const det = (koreksiTarget.detail_jawaban || {})[q.id] || {};
+                  const jenisNorm = String(q.jenis_soal || '').trim().toUpperCase();
+                  const isUraian = jenisNorm === 'URAIAN';
+                  const isIsian = jenisNorm === 'ISIAN';
+                  const isManualGradable = isUraian || isIsian;
+                  const maxBobot = Number(q.bobot) || 1;
+                  const halfBobot = Number((maxBobot / 2).toFixed(2));
+                  const currentVal = det.skor_manual ?? det.skor ?? 0;
+                  const cardCls = isUraian
+                    ? 'border-amber-300 bg-amber-50/40'
+                    : (isIsian ? 'border-blue-200 bg-blue-50/30' : 'border-slate-200');
                   return `
-                    <div class="p-3.5 rounded-2xl border ${q.jenis_soal==='URAIAN'?'border-amber-300 bg-amber-50/40':'border-slate-200'}">
+                    <div class="p-3.5 rounded-2xl border ${cardCls}">
                       <div class="flex justify-between font-bold mb-1">
-                        <span>No. ${q.nomor_urut} (${q.jenis_soal})</span>
-                        <span>Skor: ${det.skor ?? 0} / ${q.bobot} (${esc(det.status || '-')})</span>
+                        <span>No. ${q.nomor_urut} (${esc(q.jenis_soal)})</span>
+                        <span id="koreksi-badge-${esc(q.id)}">Skor: ${det.skor ?? 0} / ${maxBobot} (${esc(det.status || '-')})</span>
                       </div>
                       <div class="text-slate-700 mb-2">${renderRichText(q.pertanyaan)}</div>
                       <div class="bg-white p-2.5 rounded-xl border text-slate-800">
                         <strong>Jawaban Siswa:</strong> ${esc(typeof det.jawaban === 'object' ? JSON.stringify(det.jawaban) : (det.jawaban || '(Kosong)'))}
                       </div>
-                      ${q.jenis_soal === 'URAIAN' ? `
-                        <div class="mt-2 flex flex-wrap items-center justify-between gap-2 bg-amber-100/70 p-2.5 rounded-xl">
-                          <span class="text-amber-950"><strong>Pedoman:</strong> ${esc(q.opsi_jawaban?.pedoman || q.kunci_jawaban)}</span>
-                          <div class="flex items-center gap-1.5">
-                            <label class="font-bold">Input Skor (0 - ${q.bobot}):</label>
-                            <input type="number" step="0.5" min="0" max="${q.bobot}" name="skor_${q.id}" value="${det.skor_manual ?? det.skor ?? 0}"
-                              class="w-20 px-2 py-1 rounded-lg border bg-white font-bold" />
+                      ${isManualGradable ? `
+                        <div class="mt-2 flex flex-wrap items-center justify-between gap-2 ${isUraian ? 'bg-amber-100/70' : 'bg-blue-50/90 border border-blue-200/80'} p-2.5 rounded-xl">
+                          <span class="${isUraian ? 'text-amber-950' : 'text-blue-950'}">
+                            <strong>${isUraian ? 'Pedoman' : 'Kunci'}:</strong> ${esc(isUraian ? (q.opsi_jawaban?.pedoman || q.kunci_jawaban || '-') : (q.kunci_jawaban || '-'))}
+                          </span>
+                          <div class="flex flex-wrap items-center gap-1.5">
+                            <button type="button" onclick="CBT.setQuickKoreksiScore('${esc(q.id)}', 0, ${maxBobot})"
+                              class="px-2 py-1 rounded-lg bg-red-50 hover:bg-red-100 text-red-700 border border-red-200 text-[11px] font-bold transition">
+                              Salah (0)
+                            </button>
+                            <button type="button" onclick="CBT.setQuickKoreksiScore('${esc(q.id)}', ${halfBobot}, ${maxBobot})"
+                              class="px-2 py-1 rounded-lg bg-amber-50 hover:bg-amber-100 text-amber-800 border border-amber-200 text-[11px] font-bold transition">
+                              Parsial (${halfBobot})
+                            </button>
+                            <button type="button" onclick="CBT.setQuickKoreksiScore('${esc(q.id)}', ${maxBobot}, ${maxBobot})"
+                              class="px-2 py-1 rounded-lg bg-emerald-50 hover:bg-emerald-100 text-emerald-800 border border-emerald-200 text-[11px] font-bold transition">
+                              Benar (${maxBobot})
+                            </button>
+                            <label class="font-bold ml-1">Skor (0 - ${maxBobot}):</label>
+                            <input type="number" step="any" min="0" max="${maxBobot}"
+                              id="koreksi-skor-${esc(q.id)}"
+                              name="skor_${esc(q.id)}"
+                              value="${currentVal}"
+                              oninput="CBT.onKoreksiScoreInput('${esc(q.id)}', this.value, ${maxBobot})"
+                              class="w-20 px-2 py-1 rounded-lg border border-slate-300 bg-white font-bold text-center" />
                           </div>
                         </div>
                       ` : ''}
@@ -7557,7 +7593,7 @@ function renderAdminContent() {
                 }).join('')}
                 <div class="flex justify-end gap-2 pt-3 border-t">
                   <button type="button" onclick="CBT.closeKoreksi()" class="px-4 py-2 rounded-xl border font-bold">Tutup</button>
-                  <button type="submit" class="px-5 py-2 rounded-xl bg-emerald-600 text-white font-bold">Simpan Koreksi & Hitung Ulang Nilai</button>
+                  <button type="submit" class="px-5 py-2 rounded-xl bg-emerald-600 text-white font-bold">Simpan Koreksi &amp; Hitung Ulang Nilai</button>
                 </div>
               </form>
             </div>
@@ -9246,6 +9282,21 @@ window.CBT = {
     render();
   },
   closeKoreksi: () => { STATE.koreksiHasilId = null; render(); },
+  onKoreksiScoreInput: (soalId, val, maxBobot) => {
+    const badge = document.getElementById(`koreksi-badge-${soalId}`);
+    if (!badge) return;
+    const maxVal = Number(maxBobot) || 0;
+    const num = Number(val);
+    const clamped = Number.isFinite(num) ? Math.min(maxVal, Math.max(0, num)) : 0;
+    const st = clamped >= maxVal && maxVal > 0 ? 'benar' : (clamped > 0 ? 'parsial' : 'salah');
+    badge.textContent = `Skor: ${Number(clamped.toFixed(2))} / ${maxVal} (${st})`;
+  },
+  setQuickKoreksiScore: (soalId, skor, maxBobot) => {
+    const input = document.getElementById(`koreksi-skor-${soalId}`);
+    if (!input) return;
+    input.value = skor;
+    window.CBT.onKoreksiScoreInput(soalId, skor, maxBobot);
+  },
   saveKoreksi: saveKoreksiUraian,
   tarikNilaiBelumTerkirim: tarikNilaiSesiBelumTerkirim,
   clearRiwayatHasil,
