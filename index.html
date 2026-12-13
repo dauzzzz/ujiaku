@@ -1980,33 +1980,14 @@ async function checkStudentSessionGuard() {
   }
 }
 
-async function refreshStudentKonfirmasiData(silent = false) {
-  if (STATE.role !== 'siswa' || !STATE.user) return;
-  try {
-    const sessionValid = await checkStudentSessionGuard();
-    if (!sessionValid) return;
-    await loadStudentScopedData(STATE.user);
-    startKonfirmasiScheduleWatcher();
-    render();
-    if (!silent) {
-      notify("Jadwal dan status paket ujian berhasil diperbarui.", "success");
-    }
-  } catch (err) {
-    if (!silent) {
-      notify("Gagal memuat ulang jadwal: " + err.message, "error");
-    }
-  }
-}
-
 function teardownRealtime() {
   stopKonfirmasiScheduleWatcher();
   stopAdminMapelScheduleWatcher();
   if (STATE.realtimeChannel && sb) {
     try { sb.removeChannel(STATE.realtimeChannel); } catch (_) {}
+    STATE.realtimeChannel = null;
   }
-  STATE.realtimeChannel = null;
   STATE.realtimeConnected = false;
-
   if (STATE.fallbackPollInterval) {
     clearInterval(STATE.fallbackPollInterval);
     STATE.fallbackPollInterval = null;
@@ -2019,11 +2000,57 @@ function teardownRealtime() {
     clearInterval(STATE.periodicAutoSaveInterval);
     STATE.periodicAutoSaveInterval = null;
   }
+  if (STATE.textSaveDebounceTimer) {
+    clearTimeout(STATE.textSaveDebounceTimer);
+    STATE.textSaveDebounceTimer = null;
+  }
   if (STATE.cloudDraftDebounceTimer) {
     clearTimeout(STATE.cloudDraftDebounceTimer);
     STATE.cloudDraftDebounceTimer = null;
   }
-  STATE.pendingCloudDraftResync = false;
+}
+
+async function refreshStudentKonfirmasiData(silent = false) {
+  if (STATE.role !== 'siswa' || !STATE.user) return;
+  await runWithBusyLock('refresh-konfirmasi', async () => {
+    try {
+      await Promise.all([loadInitialData(), syncServerClock()]);
+      await loadStudentScopedData(STATE.user);
+      startKonfirmasiScheduleWatcher();
+      render();
+      if (!silent) {
+        notify("Jadwal dan status paket ujian berhasil diperbarui.", "success");
+      }
+    } catch (err) {
+      if (!silent) notify("Gagal memperbarui jadwal: " + err.message, "error");
+    }
+  });
+}
+
+function hasActiveLoginSession(siswaObj) {
+  if (!siswaObj) return false;
+  return String(siswaObj.active_session_token || '').trim() !== '';
+}
+
+async function fetchActiveStudentSessionsLite(lockedSchoolId = null) {
+  if (IS_PREVIEW) {
+    return (MOCK_DB.siswa || [])
+      .filter(s => (!lockedSchoolId || String(s.sekolah_id) === String(lockedSchoolId)) && String(s.active_session_token || '').trim() !== '')
+      .map(s => ({ id: s.id, active_session_token: s.active_session_token, last_login_at: s.last_login_at || null }));
+  }
+  if (!sb) return null;
+  try {
+    let q = sb.from('siswa')
+      .select('id,active_session_token,last_login_at')
+      .not('active_session_token', 'is', null)
+      .neq('active_session_token', '');
+    if (lockedSchoolId) q = q.eq('sekolah_id', lockedSchoolId);
+    const { data, error } = await q;
+    if (error) return null;
+    return data || [];
+  } catch (_) {
+    return null;
+  }
 }
 
 async function syncLiveMonitoringAndHasil({ includeHasil = false, silent = true, forceRender = false } = {}) {
@@ -2032,9 +2059,10 @@ async function syncLiveMonitoringAndHasil({ includeHasil = false, silent = true,
   try {
     const jadwalCols = 'id,sekolah_id,siswa_id,mapel_id,ruang_id,sesi_id,status_ujian,pelanggaran';
     const hasilLiteCols = 'id,sekolah_id,siswa_id,mapel_id,status';
-    const [latestJadwal, latestHasil] = await Promise.all([
+    const [latestJadwal, latestHasil, activeSessionRows] = await Promise.all([
       dbSelect('jadwal_peserta', null, lockedSchoolId, jadwalCols),
-      dbSelect('hasil_ujian', null, lockedSchoolId, includeHasil ? '*' : hasilLiteCols)
+      dbSelect('hasil_ujian', null, lockedSchoolId, includeHasil ? '*' : hasilLiteCols),
+      fetchActiveStudentSessionsLite(lockedSchoolId)
     ]);
 
     const prevJadwalSnap = JSON.stringify(
@@ -2046,6 +2074,31 @@ async function syncLiveMonitoringAndHasil({ includeHasil = false, silent = true,
 
     let changed = prevJadwalSnap !== nextJadwalSnap;
     STATE.jadwalList = latestJadwal;
+
+    if (Array.isArray(activeSessionRows)) {
+      const activeMap = new Map(activeSessionRows.map(r => [String(r.id), r]));
+      const prevSesSnap = JSON.stringify(
+        (STATE.siswaList || [])
+          .filter(s => String(s.active_session_token || '').trim() !== '')
+          .map(s => `${s.id}:${s.active_session_token}:${s.last_login_at || ''}`)
+      );
+      (STATE.siswaList || []).forEach(s => {
+        const fresh = activeMap.get(String(s.id));
+        if (fresh) {
+          s.active_session_token = fresh.active_session_token || null;
+          s.last_login_at = fresh.last_login_at || null;
+        } else {
+          s.active_session_token = null;
+          s.last_login_at = null;
+        }
+      });
+      const nextSesSnap = JSON.stringify(
+        (STATE.siswaList || [])
+          .filter(s => String(s.active_session_token || '').trim() !== '')
+          .map(s => `${s.id}:${s.active_session_token}:${s.last_login_at || ''}`)
+      );
+      if (prevSesSnap !== nextSesSnap) changed = true;
+    }
 
     if (Array.isArray(latestHasil)) {
       if (includeHasil) {
@@ -2632,7 +2685,8 @@ async function handleLogin(e) {
         const lastLoginMs = siswa.last_login_at ? Date.parse(siswa.last_login_at) : 0;
         const hasActiveExamInProgress = (STATE.jadwalList || []).some(j => j.status_ujian === 'Sedang Mengerjakan');
         const heartbeatWindowMs = hasActiveExamInProgress ? 90000 : 45000;
-        const isRecentHeartbeat = Number.isFinite(lastLoginMs) && lastLoginMs > 0 && (getSyncedNowMs() - lastLoginMs) < heartbeatWindowMs;
+        const elapsedMs = getSyncedNowMs() - lastLoginMs;
+        const isRecentHeartbeat = Number.isFinite(lastLoginMs) && lastLoginMs > 0 && elapsedMs > -30000 && elapsedMs < heartbeatWindowMs;
 
         if (existingToken && existingToken !== localDeviceId && isRecentHeartbeat) {
           exitExamFullscreen();
@@ -3361,34 +3415,48 @@ async function recordExamViolation(reason) {
 }
 
 document.addEventListener('visibilitychange', () => {
-  if (document.hidden && STATE.role === 'siswa' && STATE.siswaStep === 'ujian') {
-    const acCfg = getAntiCheatConfig(STATE.user?.sekolah_id);
-    if (acCfg.enabled) {
-      recordExamViolation("Sistem mendeteksi Anda berpindah tab atau meminimalkan browser.");
-    }
+  if (document.hidden && isStudentActivelyTakingExam()) {
+    recordExamViolation("Sistem mendeteksi Anda berpindah tab atau meminimalkan jendela ujian.");
   }
 });
 
-/* ============================================================================
-   KONTROL PROKTOR (RESET LOGIN & RESET SESI)
-   ============================================================================ */
-async function proktorResetLogin(jadwalId) {
-  const j = STATE.jadwalList.find(x => String(x.id) === String(jadwalId));
-  if (!j) return notify("Data peserta tidak ditemukan.", "error");
-  const s = STATE.siswaList.find(x => String(x.id) === String(j.siswa_id));
+window.addEventListener('blur', () => {
+  if (isStudentActivelyTakingExam()) {
+    recordExamViolation("Sistem mendeteksi Anda berpindah ke aplikasi atau jendela lain.");
+  }
+});
+
+async function proktorResetLogin(jadwalId, siswaIdParam = null) {
+  const isVirtual = !jadwalId || String(jadwalId).startsWith('login_') || String(jadwalId).startsWith('hasil_');
+  const j = isVirtual ? null : STATE.jadwalList.find(x => String(x.id) === String(jadwalId));
+  const targetSiswaId = j?.siswa_id || siswaIdParam || (String(jadwalId || '').startsWith('login_') ? String(jadwalId).slice(6) : null);
+  if (!targetSiswaId) return notify("Data peserta tidak ditemukan.", "error");
+
+  const s = STATE.siswaList.find(x => String(x.id) === String(targetSiswaId));
   const enforceSchoolId = STATE.role === 'proktor' ? STATE.user.sekolah_id : null;
 
   askConfirm(
     "Konfirmasi Reset Login Peserta",
     `Buka kunci login & segarkan sesi perangkat untuk ${s?.nama_lengkap || 'peserta ini'}? Jawaban yang sudah dikerjakan TETAP AMAN.`,
     async () => {
-      await runWithBusyLock(`reset-login-${jadwalId}`, async () => {
+      await runWithBusyLock(`reset-login-${targetSiswaId}`, async () => {
         try {
-          const nextStatus = j.status_ujian === 'Terkunci' ? 'Sedang Mengerjakan' : j.status_ujian;
-          await dbUpdate('jadwal_peserta', j.id, { status_ujian: nextStatus, pelanggaran: 0 }, enforceSchoolId);
-          await setStudentActiveSession(j.siswa_id, null, enforceSchoolId);
-          j.status_ujian = nextStatus;
-          j.pelanggaran = 0;
+          if (j && j.id) {
+            const nextStatus = j.status_ujian === 'Terkunci' ? 'Sedang Mengerjakan' : j.status_ujian;
+            await dbUpdate('jadwal_peserta', j.id, { status_ujian: nextStatus, pelanggaran: 0 }, enforceSchoolId);
+            j.status_ujian = nextStatus;
+            j.pelanggaran = 0;
+          } else {
+            const lockedRows = (STATE.jadwalList || []).filter(
+              x => String(x.siswa_id) === String(targetSiswaId) && x.status_ujian === 'Terkunci'
+            );
+            for (const lr of lockedRows) {
+              await dbUpdate('jadwal_peserta', lr.id, { status_ujian: 'Sedang Mengerjakan', pelanggaran: 0 }, enforceSchoolId);
+              lr.status_ujian = 'Sedang Mengerjakan';
+              lr.pelanggaran = 0;
+            }
+          }
+          await setStudentActiveSession(targetSiswaId, null, enforceSchoolId);
           render();
           notify(`Reset Login berhasil untuk ${s?.nama_lengkap || 'peserta'}. Siswa dapat login ulang sekarang.`, "success");
         } catch (err) {
@@ -6012,23 +6080,78 @@ function renderMonitoringSection(fixedRuangId = null) {
 
   const activeRows = [...activeJadwalRows, ...orphanFinishedRows];
 
+  // Gabungkan siswa yang sudah memiliki sesi login aktif (active_session_token) namun belum masuk jadwal aktif
+  const activeSiswaIdSet = new Set(activeRows.map(r => String(r.siswa_id)));
+  const scopedSiswaMonitor = getScopedSiswaList().filter(s => {
+    if (fixedRuangId && s.ruang_id && s.ruang_id !== fixedRuangId) return false;
+    if (!fixedRuangId && STATE.selectedRuangFilter !== 'Semua' && s.ruang_id !== STATE.selectedRuangFilter) return false;
+    return true;
+  });
+  scopedSiswaMonitor.forEach(s => {
+    if (!hasActiveLoginSession(s)) return;
+    if (activeSiswaIdSet.has(String(s.id))) return;
+    activeSiswaIdSet.add(String(s.id));
+    activeRows.push({
+      id: `login_${s.id}`,
+      _isLoginOnly: true,
+      sekolah_id: s.sekolah_id,
+      siswa_id: s.id,
+      mapel_id: '',
+      ruang_id: s.ruang_id || null,
+      sesi_id: s.sesi_id || null,
+      status_ujian: 'Sudah Login',
+      pelanggaran: 0
+    });
+  });
+
+  const siswaInExamOrLocked = new Set(
+    activeRows
+      .filter(r => r.status_ujian === 'Sedang Mengerjakan' || r.status_ujian === 'Terkunci')
+      .map(r => String(r.siswa_id))
+  );
+  const isRowSudahLoginKonfirmasi = (r) => {
+    if (r._isLoginOnly) return true;
+    if (r.status_ujian !== 'Belum Mulai') return false;
+    const sw = (STATE.siswaList || []).find(x => String(x.id) === String(r.siswa_id));
+    return hasActiveLoginSession(sw) && !siswaInExamOrLocked.has(String(r.siswa_id));
+  };
+
   const stats = {
-    belum: activeRows.filter(r => r.status_ujian === 'Belum Mulai').length,
+    belum: activeRows.filter(r => r.status_ujian === 'Belum Mulai' && !isRowSudahLoginKonfirmasi(r)).length,
+    sudahLogin: activeRows.filter(isRowSudahLoginKonfirmasi).length,
     sedang: activeRows.filter(r => r.status_ujian === 'Sedang Mengerjakan').length,
     terkunci: activeRows.filter(r => r.status_ujian === 'Terkunci').length,
     selesai: activeRows.filter(r => r.status_ujian === 'Selesai').length
   };
   const cleanableCount = activeJadwalRows.filter(r => r.status_ujian === 'Selesai').length + staleRows.length;
-  const rows = STATE.showFinishedMonitoring
-    ? activeRows
-    : activeRows.filter(r => r.status_ujian !== 'Selesai');
+  const statusRank = (r) => {
+    if (r.status_ujian === 'Terkunci') return 0;
+    if (r.status_ujian === 'Sedang Mengerjakan') return 1;
+    if (isRowSudahLoginKonfirmasi(r)) return 2;
+    if (r.status_ujian === 'Belum Mulai') return 3;
+    return 4;
+  };
+  const rows = (STATE.showFinishedMonitoring
+    ? [...activeRows]
+    : activeRows.filter(r => {
+        if (r.status_ujian !== 'Selesai') return true;
+        const sw = (STATE.siswaList || []).find(x => String(x.id) === String(r.siswa_id));
+        return hasActiveLoginSession(sw);
+      })
+  ).sort((a, b) => statusRank(a) - statusRank(b));
   const isAdmin = STATE.role === 'admin';
   const acCfg = getAntiCheatConfig();
 
   return `
     <div class="space-y-4">
       <div class="grid grid-cols-2 sm:grid-cols-4 gap-3">
-        <div class="glass-panel p-4 rounded-2xl"><div class="text-xs text-slate-500 font-semibold">Belum Login</div><div class="text-2xl font-extrabold text-slate-800 mt-1">${stats.belum}</div></div>
+        <div class="glass-panel p-4 rounded-2xl">
+          <div class="text-xs text-slate-500 font-semibold">Belum Login</div>
+          <div class="flex items-end justify-between gap-2 mt-1">
+            <div class="text-2xl font-extrabold text-slate-800">${stats.belum}</div>
+            ${stats.sudahLogin > 0 ? `<span class="px-2 py-0.5 rounded-lg bg-sky-100 text-sky-800 text-[10px] font-extrabold">Sudah Login: ${stats.sudahLogin}</span>` : ''}
+          </div>
+        </div>
         <div class="glass-panel p-4 rounded-2xl border-blue-200"><div class="text-xs text-blue-600 font-semibold">Sedang Mengerjakan</div><div class="text-2xl font-extrabold text-blue-700 mt-1">${stats.sedang}</div></div>
         ${isAdmin ? `
           <div class="glass-panel p-4 rounded-2xl ${acCfg.enabled ? 'border-red-200' : 'border-slate-200'}">
@@ -6125,33 +6248,46 @@ function renderMonitoringSection(fixedRuangId = null) {
                 const sek = getSekolahById(j.sekolah_id || s.sekolah_id);
                 const r = STATE.ruang.find(x => x.id === j.ruang_id) || {};
                 const m = STATE.mapelList.find(x => x.id === j.mapel_id) || {};
+                const hasActiveTok = hasActiveLoginSession(s);
+                const isKonfirmasiLogin = isRowSudahLoginKonfirmasi(j);
+                const displayStatus = isKonfirmasiLogin ? 'Sudah Login' : j.status_ujian;
                 const badge = j.status_ujian === 'Selesai' ? 'bg-emerald-100 text-emerald-800'
                   : j.status_ujian === 'Terkunci' ? 'bg-red-100 text-red-700'
                   : j.status_ujian === 'Sedang Mengerjakan' ? 'bg-blue-100 text-blue-800'
+                  : isKonfirmasiLogin ? 'bg-sky-100 text-sky-800'
                   : 'bg-slate-100 text-slate-600';
                 const isSelesai = j.status_ujian === 'Selesai';
+                const disableResetLogin = isSelesai && !hasActiveTok;
+                const disableResetSesi = Boolean(j._isLoginOnly || !j.mapel_id);
                 return `
                   <tr class="hover:bg-slate-50/80">
                     <td class="p-3"><span class="px-2 py-0.5 rounded-md bg-slate-100 font-bold text-[10px]">${esc(sek.nama_sekolah)}</span></td>
                     <td class="p-3 font-mono font-bold">${esc(s.username)}</td>
                     <td class="p-3 font-semibold text-slate-900">${esc(s.nama_lengkap)}</td>
                     <td class="p-3">Kls ${esc(s.kelas)} • ${esc(r.kode_ruang || '-')}</td>
-                    <td class="p-3">${esc(m.nama_mapel)}</td>
+                    <td class="p-3">${j._isLoginOnly ? '<span class="text-slate-400 italic">Halaman Konfirmasi</span>' : esc(m.nama_mapel)}</td>
                     <td class="p-3">
-                      <span class="px-2.5 py-1 rounded-full font-bold ${badge}">${esc(j.status_ujian)}</span>
+                      <span class="px-2.5 py-1 rounded-full font-bold ${badge}">${esc(displayStatus)}</span>
+                      ${isSelesai && hasActiveTok ? `<span class="ml-1 px-2 py-0.5 rounded-full bg-sky-100 text-sky-800 text-[10px] font-bold">Aktif Login</span>` : ''}
                       ${Number(j.pelanggaran) > 0 ? `<span class="ml-1 text-[10px] font-bold text-red-600">(${j.pelanggaran}x)</span>` : ''}
                     </td>
                     <td class="p-3 text-right space-x-1 whitespace-nowrap">
-                      <button onclick="CBT.resetLogin('${j.id}')"
-                        ${isSelesai ? 'disabled title="Peserta sudah menyelesaikan ujian"' : ''}
-                        class="px-2.5 py-1.5 rounded-lg font-bold transition ${isSelesai
+                      <button onclick="CBT.resetLogin('${j.id}', '${j.siswa_id}')"
+                        ${disableResetLogin ? 'disabled title="Peserta sudah menyelesaikan ujian"' : ''}
+                        class="px-2.5 py-1.5 rounded-lg font-bold transition ${disableResetLogin
                           ? 'bg-slate-200 text-slate-400 cursor-not-allowed'
                           : (j.status_ujian === 'Terkunci'
                             ? 'bg-amber-500 hover:bg-amber-600 text-white ring-2 ring-amber-300'
                             : 'bg-sky-600 hover:bg-sky-700 text-white')}">
                         Reset Login
                       </button>
-                      <button onclick="CBT.resetSesi('${j.id}', '${j.siswa_id}', '${j.mapel_id}')" class="px-2.5 py-1.5 rounded-lg bg-red-600 hover:bg-red-700 text-white font-bold">Reset Sesi</button>
+                      <button onclick="CBT.resetSesi('${j.id}', '${j.siswa_id}', '${j.mapel_id}')"
+                        ${disableResetSesi ? 'disabled title="Peserta belum memulai paket ujian"' : ''}
+                        class="px-2.5 py-1.5 rounded-lg font-bold transition ${disableResetSesi
+                          ? 'bg-slate-200 text-slate-400 cursor-not-allowed'
+                          : 'bg-red-600 hover:bg-red-700 text-white'}">
+                        Reset Sesi
+                      </button>
                     </td>
                   </tr>
                 `;
